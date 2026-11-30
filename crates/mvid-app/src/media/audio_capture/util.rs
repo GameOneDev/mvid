@@ -43,7 +43,7 @@ pub(crate) fn stereo_chunks(
     while done < frames {
         let n = per.min(frames - done);
         let dst = &mut scratch[..n * 2];
-        for (i, f) in dst.chunks_exact_mut(2).enumerate() {
+        for (i, f) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let src = done + i;
             let (l, r) = if planar {
                 // `b` is Some here (planar implies it).

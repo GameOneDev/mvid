@@ -163,10 +163,16 @@ mod tests {
 
     #[test]
     fn pinning_does_not_fail_in_tests() {
-        // The test binary is not a dlopen()ed image, but dladdr/dlopen on the
-        // main executable must still succeed (and be harmless).
+        // glibc's dlopen(RTLD_NOLOAD) does not find the main executable, so
+        // only macOS can pin the test binary; elsewhere it must be harmless.
         #[cfg(unix)]
-        assert!(pin_library());
+        {
+            let pinned = pin_library();
+            #[cfg(target_os = "macos")]
+            assert!(pinned);
+            #[cfg(not(target_os = "macos"))]
+            let _ = pinned;
+        }
     }
 
     #[test]

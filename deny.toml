@@ -37,6 +37,7 @@ yanked = "warn"
 unmaintained = "workspace"
 ignore = [
     # { id = "RUSTSEC-0000-0000", reason = "explain why it does not apply" },
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only (nightly-only in curve25519-dalek 4.x); we build on stable and only use X25519. Remove once crypto_box moves to curve25519-dalek >= 5.1." },
 ]
 
 [licenses]

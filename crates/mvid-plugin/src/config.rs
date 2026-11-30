@@ -111,11 +111,13 @@ mod tests {
 
     #[test]
     fn app_location_from_the_marker() {
-        let text = "# mvid: start the mvid app\n# Where:\napp=/Users/bob/dist/mvid.app\n";
-        assert_eq!(
-            marker_app_path(text),
-            Some(PathBuf::from("/Users/bob/dist/mvid.app"))
-        );
+        let abs = if cfg!(windows) {
+            "C:\\Users\\bob\\dist\\mvid.app"
+        } else {
+            "/Users/bob/dist/mvid.app"
+        };
+        let text = format!("# mvid: start the mvid app\n# Where:\napp={abs}\n");
+        assert_eq!(marker_app_path(&text), Some(PathBuf::from(abs)));
         assert_eq!(marker_app_path("# old marker without a location\n"), None);
         assert_eq!(marker_app_path("app=relative/mvid.app\n"), None);
         assert_eq!(marker_app_path(""), None);
@@ -134,6 +136,7 @@ mod tests {
     }
 
     /// Same locations as the app's `dirs::config_dir()`.
+    #[cfg(unix)]
     #[test]
     fn autostart_flag_locations() {
         let env = |k: &str| match k {
@@ -152,11 +155,6 @@ mod tests {
                 "/home/bob/Library/Application Support/mvid/autostart"
             ))
         );
-        assert!(
-            autostart_flag_path_with(&env, "windows").is_some_and(
-                |p| p.ends_with("autostart") && p.to_string_lossy().contains("Roaming")
-            )
-        );
         let home_only = |k: &str| (k == "HOME").then(|| "/home/bob".to_string());
         assert_eq!(
             autostart_flag_path_with(&home_only, "linux"),
@@ -173,6 +171,17 @@ mod tests {
             Some(PathBuf::from("/home/bob/.config/mvid/autostart"))
         );
         assert_eq!(autostart_flag_path_with(&|_| None, "linux"), None);
+    }
+
+    #[test]
+    fn autostart_flag_location_windows() {
+        let env =
+            |k: &str| (k == "APPDATA").then(|| "C:\\Users\\bob\\AppData\\Roaming".to_string());
+        assert!(
+            autostart_flag_path_with(&env, "windows").is_some_and(
+                |p| p.ends_with("autostart") && p.to_string_lossy().contains("Roaming")
+            )
+        );
     }
 
     #[test]

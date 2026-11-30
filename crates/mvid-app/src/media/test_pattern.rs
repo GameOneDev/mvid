@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(a.len(), 320 * 180 * 4);
         assert_ne!(a, b);
         // Alpha is always opaque.
-        assert!(a.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(a.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         // Counter area is drawn (white pixels present in the top-left box).
         let white = (0..20)
             .flat_map(|y| (0..60).map(move |x| (y, x)))

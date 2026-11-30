@@ -24,11 +24,15 @@ use mvid_proto::launch::LaunchTarget;
 const STEP: Duration = Duration::from_secs(20);
 
 fn app_binary() -> Option<PathBuf> {
-    // target/<profile>/deps/<test exe> -> target/<profile>/mvid-app
+    // The test exe is in target/<profile>/deps/ or, with Cargo's newer
+    // build-dir layout, target/<profile>/build/<pkg>/<hash>/out/; the app
+    // binary is in target/<profile>/.
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?;
-    let bin = dir.join(format!("mvid-app{}", std::env::consts::EXE_SUFFIX));
-    bin.is_file().then_some(bin)
+    let name = format!("mvid-app{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(&name))
+        .find(|b| b.is_file())
 }
 
 struct App {

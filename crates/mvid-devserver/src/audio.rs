@@ -183,10 +183,8 @@ fn parse_legacy_opus(target: u32, mut rest: &[u8]) -> Result<OpusPacket, VoiceEr
     }
     let (data, tail) = rest.split_at(size);
     let positional = if tail.len() >= 12 {
-        tail[..12]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+        let (floats, _) = tail[..12].as_chunks::<4>();
+        floats.iter().map(|c| f32::from_le_bytes(*c)).collect()
     } else {
         Vec::new()
     };

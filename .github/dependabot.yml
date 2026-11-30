@@ -3,24 +3,28 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 10
+      interval: monthly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
-      # Patch/minor updates of ordinary crates in one PR.
+      # LiveKit crates are pinned exactly and must be bumped together; test by
+      # hand. Must stay the first group (first match wins).
+      livekit:
+        patterns: ["livekit*", "libwebrtc", "webrtc-sys*"]
       cargo-minor:
         update-types: [minor, patch]
-        exclude-patterns:
-          # LiveKit crates are pinned exactly (=x.y.z) on purpose: they break
-          # APIs between minor versions. They get separate PRs; review and
-          # test them by hand (all of livekit/libwebrtc/webrtc-sys together).
-          - "livekit*"
-          - "libwebrtc"
-          - "webrtc-sys*"
+        exclude-patterns: ["livekit*", "libwebrtc", "webrtc-sys*"]
+      cargo-major:
+        update-types: [major]
+        exclude-patterns: ["livekit*", "libwebrtc", "webrtc-sys*"]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns: ["*"]

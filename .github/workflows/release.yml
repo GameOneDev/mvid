@@ -106,7 +106,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { name: macos-universal, os: macos-14 }
+          - { name: macos-universal, os: macos-15 }
           # Ubuntu 22.04: link against an older glibc (2.35) so the plugin
           # loads on more distributions.
           - { name: linux-x64, os: ubuntu-22.04 }
@@ -197,7 +197,7 @@ jobs:
   app-macos:
     name: app (macOS universal)
     needs: [version, licenses]
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       HAS_MACOS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
       # Same value scripts/bundle-macos-app.sh uses (ScreenCaptureKit).
