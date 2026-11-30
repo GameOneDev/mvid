@@ -786,7 +786,7 @@ impl MvidUi {
             ui.add_enabled(
                 !g.muted,
                 egui::Slider::new(&mut pct, 0.0..=MAX_VOLUME * 100.0)
-                    .step_by(5.0)
+                    .step_by(1.0)
                     .suffix(" %")
                     .text("Volume"),
             );
