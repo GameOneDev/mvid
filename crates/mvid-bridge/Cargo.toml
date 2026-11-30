@@ -36,7 +36,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
 tokio-util = "0.7"
-toml = "0.9"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
