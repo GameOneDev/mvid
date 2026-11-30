@@ -33,7 +33,7 @@ The packaging scripts copy all of these with `scripts/stage-notices.sh`.
 set of licenses in CI. To generate the crate license report locally:
 
 ```sh
-cargo install --locked cargo-about   # once
+cargo install --locked cargo-about --features cli   # once
 cargo about generate --locked --workspace -o THIRD_PARTY_LICENSES.html about.hbs
 ```
 

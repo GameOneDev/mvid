@@ -83,6 +83,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: core
+          # Only main saves caches (repository cache storage is limited).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clippy
         shell: bash
         run: cargo clippy --locked $CORE_CRATES --all-targets -- -D warnings
@@ -146,12 +148,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: workspace
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # webrtc-sys downloads a prebuilt libwebrtc (115-280 MB zipped) into the
       # `scratch` crate's OUT_DIR, which is wiped whenever `scratch` is
       # rebuilt (rust-cache miss, toolchain update). Keep the zip in a cache of
       # its own and hand the extracted copy to webrtc-sys via LK_CUSTOM_WEBRTC.
-      - name: Cache prebuilt libwebrtc
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Restore prebuilt libwebrtc
+        id: libwebrtc-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/mvid/libwebrtc/zips
           key: libwebrtc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
@@ -160,6 +164,12 @@ jobs:
       - name: Fetch prebuilt libwebrtc (sets LK_CUSTOM_WEBRTC)
         shell: bash
         run: bash scripts/fetch-libwebrtc.sh
+      - name: Save prebuilt libwebrtc
+        if: github.ref == 'refs/heads/main' && steps.libwebrtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: ${{ steps.libwebrtc-cache.outputs.cache-primary-key }}
       - name: build mvid-app
         run: cargo build --locked -p mvid-app
       - name: clippy (workspace)
