@@ -28,7 +28,7 @@ mvid-proto = { path = "../mvid-proto", features = ["crypto"] }
 parking_lot = "0.12.5"
 # Lock-free SPSC rings between real-time audio callbacks and our threads
 # (screen-share audio capture and playback, docs/design/audio-streaming.md).
-rtrb = "0.3.6"
+rtrb = "0.4.1"
 # Update checks and downloads (update/http.rs): the reqwest that livekit
 # already builds into the app (rustls, ring, webpki roots), no new features.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }

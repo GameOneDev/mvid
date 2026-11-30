@@ -2973,7 +2973,7 @@ dependencies = [
  "lazy_static",
  "log",
  "parking_lot",
- "rtrb",
+ "rtrb 0.3.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3418,7 +3418,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "reqwest 0.12.28",
- "rtrb",
+ "rtrb 0.4.1",
  "serde",
  "sha2",
  "tempfile",
@@ -5179,6 +5179,12 @@ name = "rtrb"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
+
+[[package]]
+name = "rtrb"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-hash"
