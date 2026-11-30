@@ -4,7 +4,7 @@
 # of downloading it again into every fresh cargo target directory.
 #
 # webrtc-sys normally downloads the archive itself, into the OUT_DIR of the
-# `scratch` crate (<target>/[<triple>/]<profile>/build/scratch-*/out/
+# `scratch` crate (<target>/[<triple>/]<profile>/build/scratch[-/]*/out/
 # livekit_webrtc/). That location is wiped whenever `scratch` is rebuilt
 # (new toolchain, cleaned target dir, CI cache miss). This script keeps the
 # zip in a cache directory of its own and extracts it wherever you like.
