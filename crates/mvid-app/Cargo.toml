@@ -28,16 +28,16 @@ mvid-proto = { path = "../mvid-proto", features = ["crypto"] }
 parking_lot = "0.12.5"
 # Lock-free SPSC rings between real-time audio callbacks and our threads
 # (screen-share audio capture and playback, docs/design/audio-streaming.md).
-rtrb = "0.3.6"
+rtrb = "0.4.1"
 # Update checks and downloads (update/http.rs): the reqwest that livekit
 # already builds into the app (rustls, ring, webpki roots), no new features.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # SHA-256 of update downloads (checked against the release's SHA256SUMS).
-sha2 = "0.10.9"
+sha2 = "0.11.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal", "fs"] }
-toml = "1.2.3"
+toml = "1.2.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
@@ -83,7 +83,7 @@ nokhwa = { version = "0.10", optional = true, features = ["input-v4l"] }
 livekit = { version = "=0.12.1", features = ["rustls-tls-webpki-roots", "glib-main-loop"] }
 # Screen-share audio: libpulse.so.0 loaded at runtime (PulseAudio and
 # pipewire-pulse), media/audio_capture/linux.rs + media/audio_playback/linux.rs.
-libloading = "0.8.9"
+libloading = "0.9.1"
 
 # "Keep screen awake while watching": org.freedesktop.ScreenSaver / portal
 # Inhibit over D-Bus (keep_awake.rs). Already in the tree via eframe's
