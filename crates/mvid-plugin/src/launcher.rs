@@ -349,6 +349,7 @@ mod tests {
         assert_eq!(argv, want);
     }
 
+    #[cfg(unix)]
     #[test]
     fn override_and_linux_path() {
         let var = |k: &str| match k {

@@ -456,10 +456,8 @@ unsafe extern "C" fn on_read(s: *mut Stream, _n: usize, ud: *mut c_void) {
                     let _ = rc.producer.push_partial_slice(f);
                 } else {
                     let b = unsafe { std::slice::from_raw_parts(data as *const u8, n * 4) };
-                    for c in b.chunks_exact(4) {
-                        let _ = rc
-                            .producer
-                            .push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    for c in b.as_chunks::<4>().0 {
+                        let _ = rc.producer.push(f32::from_le_bytes(*c));
                     }
                 }
             }

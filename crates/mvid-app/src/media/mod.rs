@@ -669,8 +669,8 @@ mod tests {
     fn rgba_roundtrip_byte_order() {
         let (w, h) = (16u32, 16u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for px in rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[230, 20, 30, 255]); // red
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [230, 20, 30, 255]; // red
         }
         let i420 = rgba_to_i420(&rgba, w, h).unwrap();
         let mut back = Vec::new();
@@ -682,8 +682,8 @@ mod tests {
 
         // BGRA input (desktop capture order) of the same red.
         let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for p in bgra.chunks_exact_mut(4) {
-            p.copy_from_slice(&[30, 20, 230, 255]);
+        for p in bgra.as_chunks_mut::<4>().0 {
+            *p = [30, 20, 230, 255];
         }
         let i420 = bgra_to_i420(&bgra, w * 4, w, h).unwrap();
         buffer_to_rgba(&i420, w, h, &mut back);
@@ -784,8 +784,8 @@ mod tests {
     fn frame_pixels_are_rgba_color32() {
         let (w, h) = (16u32, 8u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for px in rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[230, 20, 30, 255]);
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [230, 20, 30, 255];
         }
         let i420 = rgba_to_i420(&rgba, w, h).unwrap();
         let store = FrameStore::new(1000, 64);

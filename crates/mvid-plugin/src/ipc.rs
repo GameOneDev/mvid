@@ -174,6 +174,66 @@ pub async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) ->
     Ok(true)
 }
 
+/// Ends a connection when dropped. Dropping the split halves of a Windows
+/// pipe neither flushes nor closes it (the app would not see EOF), so there
+/// this disconnects the pipe explicitly; elsewhere it does nothing.
+struct Closer {
+    #[cfg(windows)]
+    pipe: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
+}
+
+impl Closer {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn new(stream: &Stream) -> Self {
+        Self {
+            #[cfg(windows)]
+            pipe: {
+                use std::os::windows::io::AsHandle;
+                let Stream::NamedPipe(s) = stream;
+                s.inner()
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .ok()
+                    .map(std::sync::Arc::new)
+            },
+        }
+    }
+
+    /// Wait up to `budget` for the app to read what was written, then close.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    async fn close(self, budget: Duration) {
+        #[cfg(windows)]
+        if let Some(h) = self.pipe.clone() {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: `h` keeps the handle open for the call.
+            let flush = tokio::task::spawn_blocking(move || unsafe {
+                win::FlushFileBuffers(h.as_raw_handle())
+            });
+            let _ = tokio::time::timeout(budget, flush).await;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Closer {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        if let Some(h) = &self.pipe {
+            // SAFETY: a valid pipe handle; this also ends a flush still waiting.
+            unsafe { win::DisconnectNamedPipe(h.as_raw_handle()) };
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn FlushFileBuffers(h: *mut std::ffi::c_void) -> i32;
+        pub fn DisconnectNamedPipe(h: *mut std::ffi::c_void) -> i32;
+    }
+}
+
 /// Whether the connected peer runs as our (effective) user.
 #[cfg(unix)]
 fn peer_is_same_user(stream: &Stream) -> io::Result<bool> {
@@ -202,6 +262,7 @@ async fn connection(
             return;
         }
     }
+    let closer = Closer::new(&stream);
     let (rh, mut wh) = stream.split();
     let mut reader = BufReader::new(rh);
     let mut line = Vec::new();
@@ -241,6 +302,7 @@ async fn connection(
                     wh.flush().await
                 })
                 .await;
+                closer.close(WRITE_TIMEOUT).await;
                 return;
             }
             (caps, app_version)
@@ -257,7 +319,7 @@ async fn connection(
     tracing::info!(id, app_version, "IPC client authenticated");
     let (tx, rx) = mpsc::channel(OUT_QUEUE);
     let (close_tx, mut close_rx) = oneshot::channel::<()>();
-    let writer = tokio::spawn(write_loop(id, wh, rx));
+    let writer = tokio::spawn(write_loop(id, wh, rx, closer));
     if events
         .send(IpcEvent::Authenticated {
             id,
@@ -294,7 +356,12 @@ async fn connection(
     let _ = events.send(IpcEvent::Closed { id });
 }
 
-async fn write_loop(id: u64, mut wh: SendHalf, mut rx: mpsc::Receiver<PluginToApp>) {
+async fn write_loop(
+    id: u64,
+    mut wh: SendHalf,
+    mut rx: mpsc::Receiver<PluginToApp>,
+    closer: Closer,
+) {
     while let Some(msg) = rx.recv().await {
         let last = matches!(msg, PluginToApp::Shutdown);
         let line = encode_line(&msg);
@@ -314,4 +381,5 @@ async fn write_loop(id: u64, mut wh: SendHalf, mut rx: mpsc::Receiver<PluginToAp
         }
     }
     let _ = wh.flush().await;
+    closer.close(WRITE_TIMEOUT).await;
 }

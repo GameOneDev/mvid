@@ -306,9 +306,10 @@ fn summarize_audio(
         (
             i.inbound.bytes_received,
             i.stream.codec_id.clone(),
-            Some(i.inbound.audio_level).filter(|_| i.inbound.total_samples_received > 0),
+            (i.inbound.total_samples_received > 0).then_some(i.inbound.audio_level),
         )
-    } else if let Some(o) = outbound {
+    } else {
+        let o = outbound?;
         let level = stats.iter().find_map(|r| match r {
             RtcStats::MediaSource(m)
                 if m.source.kind == "audio" && m.audio.total_samples_duration > 0.0 =>
@@ -318,8 +319,6 @@ fn summarize_audio(
             _ => None,
         });
         (o.sent.bytes_sent, o.stream.codec_id.clone(), level)
-    } else {
-        return None;
     };
     counters.audio_bytes = bytes;
     let kbps = match (dt, prev) {

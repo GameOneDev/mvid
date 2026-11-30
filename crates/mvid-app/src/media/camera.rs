@@ -184,7 +184,7 @@ fn request_permission(stop: &AtomicBool) -> Result<(), String> {
 pub fn rgb_to_rgba(rgb: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(rgb.len() / 3 * 4);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         out.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
 }

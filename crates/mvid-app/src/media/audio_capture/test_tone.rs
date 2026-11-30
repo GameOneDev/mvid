@@ -38,7 +38,7 @@ impl Drop for ToneBackend {
 /// Fills `out` (interleaved stereo) with the tone starting at sample `n`.
 pub fn render(n: u64, out: &mut [f32]) {
     let sr = SAMPLE_RATE as f64;
-    for (i, frame) in out.chunks_exact_mut(2).enumerate() {
+    for (i, frame) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let t = (n + i as u64) as f64 / sr;
         frame[0] = AMPLITUDE * (2.0 * std::f64::consts::PI * LEFT_HZ as f64 * t).sin() as f32;
         frame[1] = AMPLITUDE * (2.0 * std::f64::consts::PI * RIGHT_HZ as f64 * t).sin() as f32;
