@@ -455,6 +455,9 @@ fn stats_idle_reason(tile: TileKey, live: bool) -> Option<&'static str> {
 
 /// Spawn the controller on the current tokio runtime.
 pub fn spawn(opts: CoreOptions) -> CoreHandle {
+    // One libwebrtc runtime for the whole run, whose audio engine never
+    // shuts down between connections (see rtc::keep_media_engine).
+    crate::rtc::keep_media_engine();
     // Show every frame up to the highest rate a stream can be sent at.
     let frames = Arc::new(FrameStore::new(crate::settings::MAX_FPS, 1920));
     let shared = Arc::new(Shared {

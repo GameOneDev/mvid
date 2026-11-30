@@ -385,3 +385,121 @@ async fn p2p_loopback_carries_stereo_screen_audio() {
     local.stop();
     audio.stop();
 }
+
+/// Watch a screen with audio, stop, and watch it again, three times in one
+/// process: every session must decode the tone. libwebrtc used to shut its
+/// audio pull thread down when the last connection closed and never start it
+/// again, so every session after the first decoded nothing (see
+/// `rtc::keep_media_engine`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2p_rewatch_keeps_screen_audio() {
+    use mvid_app::media::audio::{SAMPLE_RATE, rms_peak_f32};
+    use mvid_app::media::audio_capture::{ScreenAudio, ScreenAudioOptions};
+    use mvid_app::media::audio_playback::{AudioPlayback, StreamGain};
+
+    let handle = tokio::runtime::Handle::current();
+    let settings = RtcSettings {
+        ice_servers: Vec::new(),
+        gather_timeout: Duration::from_millis(1500),
+    };
+    let (s_tx, mut s_rx) = mpsc::unbounded_channel();
+    let (v_tx, mut v_rx) = mpsc::unbounded_channel();
+    let sink = Arc::new(CountingSink::default());
+    let playback = AudioPlayback::new();
+    playback.set_recording(SAMPLE_RATE as usize / 2);
+    let tile = TileKey::remote(SHARER, StreamKind::Screen);
+    playback.set_gain(
+        tile,
+        StreamGain {
+            volume: 1.0,
+            muted: true,
+        },
+    );
+
+    let mut sharer = P2pManager::new(
+        RtcBackend::new(settings.clone(), handle.clone(), s_tx, sink.clone()),
+        P2pConfig {
+            policy: DirectPolicy::Allowed,
+            ..Default::default()
+        },
+        3,
+    );
+    let mut viewer_backend = RtcBackend::new(settings, handle.clone(), v_tx, sink.clone());
+    viewer_backend.set_audio_playback(playback.clone());
+    let mut viewer = P2pManager::new(
+        viewer_backend,
+        P2pConfig {
+            policy: DirectPolicy::Allowed,
+            ..Default::default()
+        },
+        4,
+    );
+
+    let audio = ScreenAudio::start(
+        ScreenAudioOptions {
+            mumble_pid: None,
+            test_tone: true,
+        },
+        Arc::new(|_| {}),
+    )
+    .expect("screen audio");
+    let pattern = TestPattern::new(W, H, 30);
+    let mut local = LocalVideo::start(
+        StreamKind::Screen,
+        "test pattern",
+        VideoResolution {
+            width: W,
+            height: H,
+        },
+        None,
+        move |out, stop| pattern.run(out, stop),
+    )
+    .expect("start test pattern");
+    sharer
+        .backend_mut()
+        .set_local_track(StreamKind::Screen, Some(local.track()));
+    sharer.backend_mut().set_local_audio(Some(audio.track()));
+    sharer.set_sharing(StreamKind::Screen, true);
+
+    for round in 1..=3 {
+        viewer.watch(SHARER, StreamKind::Screen, Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut rms = 0.0;
+        while Instant::now() < deadline {
+            pump(&mut viewer, VIEWER, &mut sharer, SHARER);
+            pump(&mut sharer, SHARER, &mut viewer, VIEWER);
+            tokio::select! {
+                Some(ev) = s_rx.recv() => sharer.on_backend_event(ev),
+                Some(ev) = v_rx.recv() => viewer.on_backend_event(ev),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if playback.meter(tile).map_or(0, |m| m.frames()) >= 100 {
+                rms = rms_peak_f32(&playback.recorded(tile)).0;
+                if rms > 0.1 {
+                    break;
+                }
+            }
+        }
+        let frames = playback.meter(tile).map_or(0, |m| m.frames());
+        eprintln!("round {round}: {frames} frames, rms {rms:.3}");
+        assert!(
+            rms > 0.1,
+            "round {round}: no audio decoded ({frames} frames, rms {rms})"
+        );
+
+        viewer.unwatch(SHARER, StreamKind::Screen);
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            pump(&mut viewer, VIEWER, &mut sharer, SHARER);
+            pump(&mut sharer, SHARER, &mut viewer, VIEWER);
+            tokio::select! {
+                Some(ev) = s_rx.recv() => sharer.on_backend_event(ev),
+                Some(ev) = v_rx.recv() => viewer.on_backend_event(ev),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(!playback.is_playing(tile));
+    }
+    local.stop();
+    audio.stop();
+}

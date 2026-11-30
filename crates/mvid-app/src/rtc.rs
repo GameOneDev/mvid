@@ -75,6 +75,50 @@ struct AudioSlot {
     closed: bool,
 }
 
+/// Keep libwebrtc's audio path alive for the whole run (call before any
+/// peer connection is made; later calls do nothing).
+///
+/// The bundled libwebrtc reference-counts its media engine per peer
+/// connection: the last connection closing calls `WebRtcVoiceEngine::
+/// Terminate`, which shuts down livekit's synthetic audio device (the thread
+/// that pulls received audio out of the jitter buffers every 10 ms). The
+/// next connection's `Init` does not bring it back (livekit's `AdmProxy::Init`
+/// is a no-op), so every stream after the first decoded nothing until the app
+/// restarted (stats: "silent"; libwebrtc: "Packet buffer flushed").
+///
+/// Holding one idle, never-negotiated peer connection keeps the engine
+/// referenced, so it is never terminated. Holding the `LkRuntime` here also
+/// makes every `LkRuntime::instance()` (P2P, SFU rooms, tracks) share this
+/// one factory instead of creating short-lived ones.
+pub fn keep_media_engine() {
+    struct Keep {
+        _runtime: Arc<LkRuntime>,
+        _idle: Option<PeerConnection>,
+    }
+    // SAFETY: libwebrtc objects are thread-safe ref-counted handles; these
+    // are only held, never used.
+    unsafe impl Send for Keep {}
+    unsafe impl Sync for Keep {}
+    static KEEP: std::sync::OnceLock<Keep> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| {
+        let runtime = LkRuntime::instance();
+        let idle = match runtime
+            .pc_factory()
+            .create_peer_connection(RtcConfiguration::default())
+        {
+            Ok(pc) => Some(pc),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not keep libwebrtc's audio engine alive");
+                None
+            }
+        };
+        Keep {
+            _runtime: runtime,
+            _idle: idle,
+        }
+    });
+}
+
 /// Codecs the local libwebrtc factory can encode.
 pub fn encodable_codecs() -> Vec<Codec> {
     let mut v: Vec<Codec> = LkRuntime::instance()
@@ -234,6 +278,7 @@ impl RtcBackend {
         events: mpsc::UnboundedSender<BackendEvent>,
         sink: Arc<dyn FrameSink>,
     ) -> Self {
+        keep_media_engine();
         Self {
             factory: LkRuntime::instance().pc_factory().clone(),
             settings,
