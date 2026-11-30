@@ -1,18 +1,45 @@
 version: 2
+
+# Keep the PR count low: every PR runs the whole CI matrix (3 OSes, including a
+# libwebrtc download), so updates are batched into a few grouped PRs per month
+# instead of one PR per crate per week. Security updates are not affected by
+# the schedule, grouping or cooldown and still arrive as soon as they exist.
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 10
+      interval: monthly
+    # A group counts as one PR towards this limit.
+    open-pull-requests-limit: 5
+    # Skip releases that are less than a week old (yanks, hotfix follow-ups).
+    cooldown:
+      default-days: 7
     groups:
+      # Dependabot assigns a dependency to the first group that matches, so
+      # this one must stay first.
+      #
+      # LiveKit crates are pinned exactly (=x.y.z) on purpose: they break
+      # APIs between minor versions and must be bumped together (livekit,
+      # libwebrtc and webrtc-sys). One PR; review and test it by hand. Note
+      # that livekit itself is patched locally (vendor/livekit-0.12.1).
+      livekit:
+        patterns:
+          - "livekit*"
+          - "libwebrtc"
+          - "webrtc-sys*"
       # Patch/minor updates of ordinary crates in one PR.
       cargo-minor:
         update-types: [minor, patch]
         exclude-patterns:
-          # LiveKit crates are pinned exactly (=x.y.z) on purpose: they break
-          # APIs between minor versions. They get separate PRs; review and
-          # test them by hand (all of livekit/libwebrtc/webrtc-sys together).
+          - "livekit*"
+          - "libwebrtc"
+          - "webrtc-sys*"
+      # Breaking updates (including 0.x -> 0.y) of ordinary crates in one PR
+      # as well, instead of one PR each. Related crates move together (e.g.
+      # sha1/sha2 and the digest traits), which separate PRs cannot do.
+      cargo-major:
+        update-types: [major]
+        exclude-patterns:
           - "livekit*"
           - "libwebrtc"
           - "webrtc-sys*"
@@ -20,7 +47,9 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns: ["*"]

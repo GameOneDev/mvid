@@ -163,10 +163,19 @@ mod tests {
 
     #[test]
     fn pinning_does_not_fail_in_tests() {
-        // The test binary is not a dlopen()ed image, but dladdr/dlopen on the
-        // main executable must still succeed (and be harmless).
+        // The test binary is not a dlopen()ed image. macOS still resolves the
+        // main executable's path through dlopen(RTLD_NOLOAD), so pinning
+        // succeeds there; glibc's main program has no name in its link map,
+        // so on Linux it finds nothing and reports false (the real plugin is
+        // a dlopen()ed .so, where it works). Either way it must be harmless.
         #[cfg(unix)]
-        assert!(pin_library());
+        {
+            let pinned = pin_library();
+            #[cfg(target_os = "macos")]
+            assert!(pinned);
+            #[cfg(not(target_os = "macos"))]
+            let _ = pinned;
+        }
     }
 
     #[test]

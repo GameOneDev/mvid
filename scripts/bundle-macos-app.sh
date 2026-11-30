@@ -203,7 +203,7 @@ if [ -n "${MVID_SIGN_IDENTITY:-}" ]; then
 fi
 
 mkdir -p "$dist"
-rm -rf "$dist/mvid.app" "$dist/$zip_name"
+rm -rf "${dist:?}/mvid.app" "${dist:?}/${zip_name:?}"
 # --norsrc/--noextattr: keep the signed bundle free of xattrs on exFAT.
 ditto --norsrc --noextattr --noqtn "$app" "$dist/mvid.app"
 cp "$work/$zip_name" "$dist/$zip_name"
