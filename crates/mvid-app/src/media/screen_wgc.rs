@@ -72,6 +72,22 @@ pub struct ColorInfo {
 
 /// Whether to capture with this module instead of libwebrtc, and the
 /// monitor's color info.
+/// Color mode of the primary monitor for a capture that converts on the
+/// GPU (`gpu_screen_win`), or `None` when `MVID_SCREEN_CAPTURE=webrtc` asks
+/// for libwebrtc's capturer.
+pub fn capture_color() -> Option<ColorInfo> {
+    let forced = std::env::var("MVID_SCREEN_CAPTURE").unwrap_or_default();
+    if forced.eq_ignore_ascii_case("webrtc") {
+        return None;
+    }
+    let info = primary_color_info().unwrap_or(ColorInfo {
+        advanced: false,
+        sdr_white: DEFAULT_SDR_WHITE,
+    });
+    tracing::info!(?info, "screen color mode");
+    Some(info)
+}
+
 pub fn wanted() -> Option<ColorInfo> {
     let forced = std::env::var("MVID_SCREEN_CAPTURE").unwrap_or_default();
     let info = primary_color_info();
@@ -86,7 +102,7 @@ pub fn wanted() -> Option<ColorInfo> {
     }
 }
 
-fn primary_monitor() -> HMONITOR {
+pub(super) fn primary_monitor() -> HMONITOR {
     // SAFETY: plain query.
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
 }

@@ -33,6 +33,26 @@ impl ScreenCapture {
     pub fn run(self, out: FrameOut, stop: Arc<AtomicBool>, on_error: ErrorFn) {
         // Windows with HDR or Automatic color management: libwebrtc's 8-bit
         // capture comes out far too dark; capture FP16 and map it to SDR.
+        // Windows with GPU encoding: capture, convert and encode on the GPU.
+        #[cfg(target_os = "windows")]
+        if out.is_pre_encoded()
+            && let Some(color) = super::screen_wgc::capture_color()
+        {
+            match super::gpu_screen_win::run(
+                color,
+                self.include_cursor,
+                self.fps,
+                out.clone(),
+                stop.clone(),
+                on_error.clone(),
+            ) {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "GPU screen pipeline unavailable; capturing on the CPU"
+                ),
+            }
+        }
         #[cfg(target_os = "windows")]
         if let Some(info) = super::screen_wgc::wanted() {
             match super::screen_wgc::HdrCapture::open(info, self.include_cursor) {

@@ -156,11 +156,119 @@ impl FrameOut {
             let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
             self.source.capture_frame(&frame);
         }
+        self.mark_live();
+    }
+
+    /// First frame out: report the source live (once).
+    fn mark_live(&self) {
         if !self.live.swap(true, Ordering::SeqCst)
             && let Some(f) = &self.on_live
         {
             f();
         }
+    }
+
+    // ---- For capture paths that encode themselves (GPU pipeline). ----
+
+    /// The size a `w`x`h` capture is sent at (height cap, even sizes).
+    pub fn target_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let (nw, nh) = match &self.limits {
+            Some(l) => crate::settings::capped_size(w, h, l.max_height()),
+            None => (w, h),
+        };
+        ((nw & !1).max(2), (nh & !1).max(2))
+    }
+
+    /// Starting bitrate of GPU encoding (bits/s).
+    pub fn gpu_start_bitrate(&self) -> u32 {
+        self.gpu.map_or(2_500_000, |g| g.bitrate_bps)
+    }
+
+    /// Whether a viewer asked for a keyframe since the last call.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.source.take_keyframe_request()
+    }
+
+    /// The bitrate libwebrtc wants now (bits/s), if it changed.
+    pub fn take_target_bitrate(&self) -> Option<u32> {
+        self.source
+            .take_rate_control_request()
+            .filter(|r| r.target_bitrate_bps > 0)
+            .map(|r| r.target_bitrate_bps.min(u64::from(u32::MAX)) as u32)
+    }
+
+    /// Send one H.264 access unit (Annex-B) to the pre-encoded source.
+    pub fn send_access_unit(&self, data: &[u8], keyframe: bool, width: u32, height: u32) {
+        use livekit::webrtc::video_frame::{
+            EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame,
+        };
+        let frame = EncodedVideoFrame {
+            codec: EncodedVideoCodec::H264,
+            payload: data,
+            // 0: libwebrtc stamps it with the current time.
+            timestamp_us: 0,
+            frame_type: if keyframe {
+                EncodedFrameType::Key
+            } else {
+                EncodedFrameType::Delta
+            },
+            resolution: VideoResolution { width, height },
+            frame_metadata: None,
+        };
+        self.source.capture_encoded_frame(&frame);
+        self.mark_live();
+    }
+
+    /// Whether the preview wants a picture now ([`FrameOut::preview_nv12`]).
+    pub fn preview_due(&self) -> bool {
+        self.preview.is_some()
+            && self
+                .last_preview
+                .lock()
+                .is_none_or(|t| t.elapsed() >= self.preview_interval)
+    }
+
+    /// Show an NV12 picture (separate Y and interleaved UV planes) in the
+    /// local preview.
+    pub fn preview_nv12(
+        &self,
+        w: u32,
+        h: u32,
+        y: &[u8],
+        y_stride: usize,
+        uv: &[u8],
+        uv_stride: usize,
+    ) {
+        let Some(p) = &self.preview else { return };
+        *self.last_preview.lock() = Some(Instant::now());
+        let mut buf = I420Buffer::new(w, h);
+        let (sy, su, sv) = buf.strides();
+        let (sy, su, sv) = (sy as usize, su as usize, sv as usize);
+        let (dy, du, dv) = buf.data_mut();
+        let (w, h) = (w as usize, h as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        for r in 0..h {
+            if let (Some(src), Some(dst)) = (
+                y.get(r * y_stride..r * y_stride + w),
+                dy.get_mut(r * sy..r * sy + w),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        for r in 0..ch {
+            let Some(src) = uv.get(r * uv_stride..r * uv_stride + cw * 2) else {
+                break;
+            };
+            for (i, px) in src.chunks_exact(2).enumerate() {
+                if let Some(d) = du.get_mut(r * su + i) {
+                    *d = px[0];
+                }
+                if let Some(d) = dv.get_mut(r * sv + i) {
+                    *d = px[1];
+                }
+            }
+        }
+        p.on_frame(self.tile, &buf);
     }
 
     /// Encode `buffer` on the GPU (encoder kept per capture thread) and

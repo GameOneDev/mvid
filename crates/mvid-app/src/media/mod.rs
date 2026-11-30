@@ -13,6 +13,8 @@ pub mod source;
 pub mod test_pattern;
 
 #[cfg(target_os = "windows")]
+mod gpu_screen_win;
+#[cfg(target_os = "windows")]
 mod hw_encoder_win;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod screen;

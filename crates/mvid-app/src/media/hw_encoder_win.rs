@@ -22,25 +22,28 @@
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
+use ::windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use ::windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
-    MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
 };
+use ::windows::Win32::Media::MediaFoundation::{MF_SA_D3D11_AWARE, MFT_MESSAGE_SET_D3D_MANAGER};
 use ::windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -120,6 +123,8 @@ pub struct H264Encoder {
     force_key: bool,
     sequence_header: Vec<u8>,
     pub name: String,
+    /// D3D11 mode: the device manager the MFT reads textures through.
+    _manager: Option<IMFDXGIDeviceManager>,
     /// Last field: Media Foundation shuts down after every object above.
     _mf: MfGuard,
 }
@@ -193,7 +198,46 @@ impl H264Encoder {
     /// Open the first hardware encoder that accepts `width`x`height` at
     /// `fps` and `bitrate` bits/s. Must stay on the calling thread.
     pub fn open(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
+        Self::open_with(width, height, fps, bitrate, None)
+    }
+
+    /// Like [`H264Encoder::open`], reading NV12 textures of `device`
+    /// ([`H264Encoder::encode_texture`]) instead of system memory. Only
+    /// encoders that are D3D11-aware (and on that device's GPU) accept.
+    /// `device` must be multithread-protected (the MFT uses it from its
+    /// own threads).
+    pub fn open_d3d(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self, String> {
+        Self::open_with(width, height, fps, bitrate, Some(device))
+    }
+
+    fn open_with(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        device: Option<&ID3D11Device>,
+    ) -> Result<Self, String> {
         let mf = MfGuard::new().map_err(|e| format!("Media Foundation: {e}"))?;
+        let manager = match device {
+            None => None,
+            // SAFETY: documented device-manager setup.
+            Some(d) => unsafe {
+                let mut token = 0u32;
+                let mut m: Option<IMFDXGIDeviceManager> = None;
+                MFCreateDXGIDeviceManager(&mut token, &mut m)
+                    .map_err(|e| format!("device manager: {e}"))?;
+                let m = m.ok_or("device manager: none")?;
+                m.ResetDevice(d, token)
+                    .map_err(|e| format!("device manager: {e}"))?;
+                Some(m)
+            },
+        };
         // SAFETY: COM/MF started above (on this thread).
         let candidates = unsafe { hardware_encoders() };
         if candidates.is_empty() {
@@ -203,12 +247,20 @@ impl H264Encoder {
         for a in candidates {
             let name = friendly_name(&a);
             // SAFETY: documented activation; the object is shut down on drop.
-            match unsafe { Self::configure(&a, width, height, fps, bitrate) } {
+            match unsafe { Self::configure(&a, width, height, fps, bitrate, manager.as_ref()) } {
                 Ok(parts) => {
-                    tracing::info!(encoder = %name, width, height, fps, kbps = bitrate / 1000, "GPU H.264 encoder");
-                    return Ok(Self::from_parts(
-                        parts, name, width, height, fps, bitrate, mf,
-                    ));
+                    tracing::info!(
+                        encoder = %name,
+                        width,
+                        height,
+                        fps,
+                        kbps = bitrate / 1000,
+                        gpu_input = manager.is_some(),
+                        "GPU H.264 encoder"
+                    );
+                    let mut e = Self::from_parts(parts, name, width, height, fps, bitrate, mf);
+                    e._manager = manager;
+                    return Ok(e);
                 }
                 Err(e) => {
                     tracing::debug!(encoder = %name, error = %e, "encoder rejected");
@@ -249,6 +301,7 @@ impl H264Encoder {
             force_key: true,
             sequence_header: p.sequence_header,
             name,
+            _manager: None,
             _mf: mf,
         }
     }
@@ -261,6 +314,7 @@ impl H264Encoder {
         height: u32,
         fps: u32,
         bitrate: u32,
+        manager: Option<&IMFDXGIDeviceManager>,
     ) -> ::windows::core::Result<Parts> {
         // SAFETY (whole block): documented MFT setup sequence: unlock async,
         // codec properties, output type before input type, start streaming.
@@ -271,6 +325,14 @@ impl H264Encoder {
                 attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             }
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            if let Some(m) = manager {
+                if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                    return Err(::windows::core::Error::from_hresult(
+                        ::windows::Win32::Foundation::E_NOTIMPL,
+                    ));
+                }
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize)?;
+            }
 
             let (mut ins, mut outs) = ([0u32], [0u32]);
             let (input_id, output_id) = match mft.GetStreamIDs(&mut ins, &mut outs) {
@@ -373,17 +435,46 @@ impl H264Encoder {
         frame: &I420Planes<'_>,
         timestamp_us: i64,
     ) -> Result<Vec<AccessUnit>, String> {
+        // SAFETY: MF calls on the encoder's thread.
+        self.feed(|e| unsafe { e.nv12_sample(frame, timestamp_us) })
+    }
+
+    /// Encode an NV12 texture of the device given to
+    /// [`H264Encoder::open_d3d`] (same size as the encoder). The texture must
+    /// not be written again until a few more frames were encoded.
+    pub fn encode_texture(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        timestamp_us: i64,
+    ) -> Result<Vec<AccessUnit>, String> {
+        let duration = 10_000_000 / i64::from(self.fps.max(1));
+        // SAFETY: documented MF calls; the buffer holds its own reference to
+        // the texture.
+        self.feed(|_| unsafe {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(timestamp_us * 10)?;
+            sample.SetSampleDuration(duration)?;
+            Ok(sample)
+        })
+    }
+
+    /// Feed the sample `make` builds when the encoder wants input, and
+    /// collect output (waiting briefly for this frame's).
+    fn feed(
+        &mut self,
+        make: impl FnOnce(&Self) -> ::windows::core::Result<IMFSample>,
+    ) -> Result<Vec<AccessUnit>, String> {
         let mut out = Vec::new();
         self.pump(&mut out).map_err(|e| e.to_string())?;
         if self.need_input == 0 {
             // The GPU is still busy with earlier frames: skip this one.
             return Ok(out);
         }
+        let sample = make(self).map_err(|e| e.to_string())?;
         // SAFETY: MF calls on the encoder's thread.
         unsafe {
-            let sample = self
-                .nv12_sample(frame, timestamp_us)
-                .map_err(|e| e.to_string())?;
             if self.force_key
                 && let Some(c) = &self.codec
             {
