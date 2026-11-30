@@ -3445,7 +3445,7 @@ dependencies = [
  "livekit-api",
  "mvid-mumble",
  "mvid-proto",
- "rand 0.9.5",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "sha2",
