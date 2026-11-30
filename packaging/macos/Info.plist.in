@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Info.plist template for mvid.app (the mvid-app companion).
+  Rendered by scripts/bundle-macos-app.sh:
+    @VERSION@    marketing version, X.Y.Z (workspace Cargo.toml)
+    @BUILD@      build number (MVID_BUILD_NUMBER, default = @VERSION@)
+    @BUNDLE_ID@  bundle identifier (MVID_BUNDLE_ID, default io.github.gameonedev.mvid)
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>mvid</string>
+	<key>CFBundleName</key>
+	<string>mvid</string>
+	<key>CFBundleExecutable</key>
+	<string>mvid-app</string>
+	<key>CFBundleIdentifier</key>
+	<string>@BUNDLE_ID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>CFBundleIconFile</key>
+	<string>mvid</string>
+
+	<!-- ScreenCaptureKit (used by libwebrtc's desktop capturer and the system
+	     content picker) requires macOS 12.3. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>12.3</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.social-networking</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+
+	<!-- Privacy strings. macOS terminates a process that opens the camera
+	     without NSCameraUsageDescription. Voice stays in Mumble, so no
+	     NSMicrophoneUsageDescription is declared (the microphone is never
+	     opened). NSAudioCaptureUsageDescription covers screen-share audio:
+	     Core Audio process taps (macOS 14.2+) that record what the computer
+	     plays, always leaving out Mumble and mvid itself
+	     (docs/design/audio-streaming.md). -->
+	<key>NSCameraUsageDescription</key>
+	<string>mvid sends your camera video to the people you are talking to in your Mumble channel, only while you have the camera turned on.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>mvid shares the screen or window you pick with the people in your Mumble channel, only while you are sharing.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>mvid shares your computer's sound (never Mumble) with the people watching your screen share, only while you share with audio on.</string>
+
+	<!-- mvid://open?... and mvid://watch?... links (posted by the Mumble plugin
+	     into the chat log and used to launch the app via LaunchServices). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>@BUNDLE_ID@.url</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mvid</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

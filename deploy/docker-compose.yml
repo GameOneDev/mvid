@@ -1,0 +1,110 @@
+# mvid server side: LiveKit SFU + mvid-bridge (Mumble bot) + Caddy (TLS).
+#
+#   cp .env.example .env                       # fill in
+#   cp mvid-bridge.example.toml mvid-bridge.toml   # fill in
+#   docker compose build mvid-bridge
+#   docker compose run --rm --no-deps mvid-bridge check-config
+#   docker compose up -d --build
+#   docker compose --profile test up -d --build    # + a throwaway Murmur
+#
+# Host ports to open in the firewall (see docs/ADMIN.md):
+#   80/tcp, 443/tcp (+443/udp for HTTP/3)   Caddy: ACME + wss://$LIVEKIT_DOMAIN
+#   7881/tcp                                LiveKit ICE/TCP
+#   7882/udp                                LiveKit ICE/UDP (single-port mux)
+#   3478/udp, 5349/tcp                      only if TURN is enabled in livekit.yaml
+#   64738/tcp+udp                           only with --profile test
+name: mvid
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    command: --config /etc/livekit.yaml
+    restart: unless-stopped
+    environment:
+      # "<key>: <secret>" (the space after the colon is required).
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+      # For TURN/TLS with your own certificate (see livekit.yaml):
+      # - ./certs:/certs:ro
+    ports:
+      # Published 1:1 so the STUN-discovered public IP plus these ports are the
+      # correct ICE candidates (use_external_ip: true).
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+      # TURN (only if enabled in livekit.yaml):
+      # - "3478:3478/udp"
+      # - "5349:5349/tcp"
+    expose:
+      - "7880"
+
+  mvid-bridge:
+    build:
+      context: ..
+      dockerfile: deploy/bridge.Dockerfile
+    image: mvid-bridge:local
+    restart: unless-stopped
+    depends_on:
+      - livekit
+    command: ["run"]
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      # Config path for every subcommand, so `docker compose run --rm --no-deps
+      # mvid-bridge check-config` (or `gen-cert`) works too.
+      MVID_BRIDGE_CONFIG: /etc/mvid-bridge/config.toml
+      # Override the [livekit] secrets in the TOML so they live only in .env.
+      # These and MVID_MUMBLE_PASSWORD are the only settings the bridge reads
+      # from the environment. [livekit] public_url must be set in
+      # mvid-bridge.toml (wss://$LIVEKIT_DOMAIN).
+      MVID_LIVEKIT_API_KEY: "${LIVEKIT_API_KEY}"
+      MVID_LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET}"
+    volumes:
+      - ./mvid-bridge.toml:/etc/mvid-bridge/config.toml:ro
+      # Persistent bot identity (cert.pem/key.pem). Losing it changes the
+      # bot's certificate hash: users must trust the bridge again.
+      - bridge-data:/var/lib/mvid-bridge
+    expose:
+      # LiveKit webhooks: http://mvid-bridge:8090/livekit/webhook (internal only).
+      - "8090"
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      - livekit
+    environment:
+      LIVEKIT_DOMAIN: "${LIVEKIT_DOMAIN:?set LIVEKIT_DOMAIN in .env}"
+      ACME_EMAIL: "${ACME_EMAIL:-}"
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # Throwaway Murmur for local/integration tests: --profile test.
+  # Point mvid-bridge.toml at host "mumble-server", port 64738.
+  mumble-server:
+    image: mumblevoip/mumble-server:v1.6.1001
+    profiles: ["test"]
+    restart: unless-stopped
+    environment:
+      MUMBLE_SUPERUSER_PASSWORD: "${MUMBLE_SUPERUSER_PASSWORD:-}"
+      # Murmur's own defaults are 4 msg/s, burst 15. Lower these (e.g. 1 / 1)
+      # to exercise mvid's pacer and retransmits under the strictest setting.
+      MUMBLE_CONFIG_PLUGINMESSAGELIMIT: "4"
+      MUMBLE_CONFIG_PLUGINMESSAGEBURST: "15"
+      MUMBLE_CONFIG_WELCOMETEXT: "mvid test server"
+    ports:
+      - "64738:64738/tcp"
+      - "64738:64738/udp"
+    volumes:
+      - mumble-data:/data
+
+volumes:
+  bridge-data:
+  caddy-data:
+  caddy-config:
+  mumble-data:

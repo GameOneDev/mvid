@@ -1,0 +1,45 @@
+[package]
+name = "mvid-plugin"
+description = "mvid Mumble plugin: presence + signalling over Mumble plugin data, IPC to mvid-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lib]
+name = "mvid_plugin"
+# cdylib: the library Mumble loads. rlib: lets tests (and other crates' test
+# harnesses) drive the plugin core with a mock Mumble API.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mvid-proto = { path = "../mvid-proto" }
+getrandom = "0.3.4"
+interprocess = { version = "2.4.10", features = ["tokio"] }
+thiserror = "2.0.21"
+# No `process`/`signal` features on purpose: they install process-wide signal
+# handlers, which a dynamically loaded (and unloadable) plugin must never do.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+
+# Update check (https.rs): blocking TLS with the ring provider and compiled-in
+# roots, no runtime threads, no process-wide provider (same versions as the
+# app's tree).
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+# Certificates for the local TLS test server (https.rs tests).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[target.'cfg(unix)'.dependencies]
+# Peer-credential checks, log/discovery file modes, library pinning.
+libc = "0.2.177"

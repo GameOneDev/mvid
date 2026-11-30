@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=mvid
+GenericName=Mumble video and screen sharing
+Comment=Camera video and screen sharing for your Mumble channel
+Exec=mvid-app %u
+TryExec=mvid-app
+Icon=mvid
+Terminal=false
+Categories=Network;InstantMessaging;AudioVideo;Video;
+Keywords=mumble;video;screen;share;webcam;
+MimeType=x-scheme-handler/mvid;
+StartupNotify=true
+StartupWMClass=mvid-app
+# Start it from the launcher: it finds the running Mumble plugin through the
+# discovery file. The plugin can also start it itself (MVID_AUTOSTART=1).
+# The mvid:// scheme handler is optional; the plugin posts no links.

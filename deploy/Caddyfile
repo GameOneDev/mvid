@@ -1,0 +1,24 @@
+# Caddy: automatic HTTPS (Let's Encrypt) for LiveKit signalling.
+# Clients connect to wss://$LIVEKIT_DOMAIN. Caddy terminates TLS and proxies
+# HTTP + WebSocket to livekit:7880. Media (ICE) does not go through Caddy: it
+# uses 7881/tcp and 7882/udp on the LiveKit container directly.
+{
+	email {$ACME_EMAIL}
+}
+
+{$LIVEKIT_DOMAIN} {
+	encode zstd gzip
+
+	# reverse_proxy upgrades WebSocket connections automatically. Disable
+	# response buffering and keep long-lived signalling connections alive
+	# across config reloads.
+	reverse_proxy livekit:7880 {
+		flush_interval -1
+		stream_close_delay 5m
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

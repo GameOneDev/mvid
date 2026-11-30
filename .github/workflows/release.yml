@@ -1,0 +1,473 @@
+name: Release
+
+# Push a tag vX.Y.Z (matching [workspace.package] version in Cargo.toml) to
+# build every artifact and create a *draft* GitHub release with them. Review
+# the draft and publish it by hand.
+#
+# A manual run (workflow_dispatch) builds the same artifacts and uploads them
+# as workflow artifacts only; it creates a release only when started on a tag.
+#
+# Optional secrets (macOS signing/notarization; without them the plugin and
+# app are ad-hoc signed and not notarized):
+#   MACOS_CERT_P12            base64 of a "Developer ID Application" .p12
+#   MACOS_CERT_PASSWORD       its password
+#   MACOS_SIGN_IDENTITY       e.g. "Developer ID Application: Name (TEAMID)"
+#   MACOS_NOTARY_APPLE_ID, MACOS_NOTARY_TEAM_ID, MACOS_NOTARY_PASSWORD
+#                             Apple ID + app-specific password for notarytool
+#
+# Asset names and layouts are a contract: installed plugins (Mumble's plugin
+# updater) and apps (the app's own updater) look for mvid-<v>.mumble_plugin,
+# mvid-<v>-macos.zip (one top-level mvid.app), mvid-app-<v>-setup.exe,
+# mvid-app-<v>-linux-x86_64.tar.gz (mvid-app-<v>-linux-x86_64/mvid-app) and
+# SHA256SUMS listing them. Renaming one breaks every installed updater; see
+# "Release assets are a contract" in docs/DEVELOPING.md and
+# crates/mvid-proto/src/release.rs.
+#
+# Container image of mvid-bridge (ghcr.io/<owner>/mvid-bridge): built and
+# pushed only on a tag ref, and only when the manual run's
+# `publish_bridge_image` input is true or the repository variable
+# PUBLISH_BRIDGE_IMAGE is "true".
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_bridge_image:
+        description: Build and push the mvid-bridge container image to ghcr.io
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Compiled into the plugin: the download link of its "app not installed" hint.
+  MVID_INSTALL_URL: https://github.com/${{ github.repository }}/releases/latest
+  # Must match the LLVM that livekit/rust-sdks' CI installs (webrtc-sys needs
+  # clang >= 21 on Linux).
+  LLVM_VERSION: "21.1.8"
+  # Every artifact must carry its notices, including the cargo-about report
+  # (scripts/stage-notices.sh fails instead of warning).
+  MVID_STRICT_NOTICES: "1"
+
+jobs:
+  version:
+    name: version check
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: v
+        run: |
+          . scripts/lib.sh
+          version="$(workspace_version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version (expected v$version)"
+            exit 1
+          fi
+          echo "version $version"
+
+  # ---------------------------------------------------------------------------
+  # THIRD_PARTY_LICENSES.html: license texts of every crate in the binaries.
+  # ---------------------------------------------------------------------------
+  licenses:
+    name: crate license report (cargo-about)
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - run: cargo install --locked cargo-about@0.9.3
+      - run: cargo about generate --locked --workspace -o THIRD_PARTY_LICENSES.html about.hbs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crate-licenses
+          path: THIRD_PARTY_LICENSES.html
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Mumble plugin: one library per platform, then one .mumble_plugin bundle.
+  # ---------------------------------------------------------------------------
+  plugin:
+    name: plugin (${{ matrix.name }})
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: macos-universal, os: macos-14 }
+          # Ubuntu 22.04: link against an older glibc (2.35) so the plugin
+          # loads on more distributions.
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
+          - { name: windows-x64, os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    env:
+      # Only a "true"/"false" flag here: the secrets themselves are passed to
+      # the import/sign steps only, never to steps that run cargo (every
+      # dependency's build script could read them).
+      HAS_MACOS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      # No secrets in this step; on macOS the dylib is ad-hoc signed here and
+      # re-signed below when a certificate is configured.
+      - name: build plugin
+        shell: bash
+        env:
+          MVID_SIGN_IDENTITY: ""
+        run: bash scripts/build-plugin.sh
+      - name: Import signing certificate (macOS, optional)
+        if: runner.os == 'macOS' && env.HAS_MACOS_CERT == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/build.keychain-db"
+          pw="$(openssl rand -hex 16)"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc"
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+      - name: Sign plugin (macOS, optional)
+        if: runner.os == 'macOS' && env.HAS_MACOS_CERT == 'true'
+        env:
+          MVID_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          codesign --force --timestamp --options runtime \
+            --sign "$MVID_SIGN_IDENTITY" dist/plugin/macos-universal/libmvid_plugin.dylib
+          codesign --verify --strict --verbose=2 dist/plugin/macos-universal/libmvid_plugin.dylib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: plugin-${{ matrix.name }}
+          path: dist/plugin/
+          if-no-files-found: error
+
+  plugin-bundle:
+    name: package .mumble_plugin
+    needs: [version, licenses, plugin]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-licenses
+          path: .
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: plugin-*
+          path: dist/plugin
+          merge-multiple: true
+      - run: find dist/plugin -type f -print
+      - name: check all platforms are present
+        run: |
+          for f in macos-universal/libmvid_plugin.dylib linux-x64/libmvid_plugin.so \
+                   linux-arm64/libmvid_plugin.so windows-x64/mvid_plugin.dll; do
+            test -s "dist/plugin/$f" || { echo "::error::missing dist/plugin/$f"; exit 1; }
+          done
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils zip
+      - run: bash scripts/package-plugin.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-plugin
+          path: dist/mvid-${{ needs.version.outputs.version }}.mumble_plugin
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Companion app (links libwebrtc; webrtc-sys downloads the prebuilt).
+  # ---------------------------------------------------------------------------
+  app-macos:
+    name: app (macOS universal)
+    needs: [version, licenses]
+    runs-on: macos-14
+    env:
+      HAS_MACOS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+      # Same value scripts/bundle-macos-app.sh uses (ScreenCaptureKit).
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-licenses
+          path: .
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      # Build without any secrets in the environment; the bundle step below
+      # then only lipos, signs and notarizes (it runs no cargo).
+      - name: build (arm64 + x86_64)
+        run: |
+          cargo build --locked --release -p mvid-app --target aarch64-apple-darwin
+          cargo build --locked --release -p mvid-app --target x86_64-apple-darwin
+      - name: Import signing certificate (optional)
+        if: env.HAS_MACOS_CERT == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/build.keychain-db"
+          pw="$(openssl rand -hex 16)"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc"
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+      # Without the secrets the app is ad-hoc signed and not notarized.
+      # No --build: the script lipos the two target builds from above.
+      - name: bundle + sign (+ notarize)
+        env:
+          MVID_STRICT_NOTICES: "1"
+          MVID_SIGN_IDENTITY: ${{ env.HAS_MACOS_CERT == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
+          MVID_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MVID_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MVID_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: bash scripts/bundle-macos-app.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-app-macos
+          path: dist/mvid-${{ needs.version.outputs.version }}-macos.zip
+          if-no-files-found: error
+
+  app-windows:
+    name: app (Windows x64)
+    needs: [version, licenses]
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-licenses
+          path: .
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - name: libclang (for bindgen)
+        shell: bash
+        run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+      - name: build
+        run: cargo build --locked --release -p mvid-app
+      - name: stage notices
+        shell: bash
+        run: bash scripts/stage-notices.sh --app --strict dist/notices
+      - name: portable zip
+        shell: pwsh
+        run: |
+          $stage = "dist\mvid-app-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\mvid-app.exe $stage
+          Copy-Item dist\notices\* $stage
+          Compress-Archive -Path $stage -DestinationPath "dist\mvid-app-$env:VERSION-windows-x64.zip" -Force
+      - name: installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=..\..\target\release" "/DNoticesDir=..\..\dist\notices" packaging\windows\mvid-app.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-app-windows
+          path: |
+            dist/mvid-app-${{ env.VERSION }}-setup.exe
+            dist/mvid-app-${{ env.VERSION }}-windows-x64.zip
+          if-no-files-found: error
+
+  # No AppImage/deb packaging exists yet (see packaging/linux/README.md), so
+  # the Linux app ships as a tarball. x86_64 only: libwebrtc prebuilts exist
+  # for arm64 too, but the arm64 app is untested.
+  app-linux:
+    name: app (Linux x64)
+    needs: [version, licenses]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-licenses
+          path: .
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - name: build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            lld pkg-config libssl-dev libasound2-dev libgl1-mesa-dev \
+            libglib2.0-dev libgbm-dev libdrm-dev libx11-dev libxext-dev libxfixes-dev \
+            libxdamage-dev libxrandr-dev libxcomposite-dev libva-dev \
+            libpipewire-0.3-dev libclang-dev libudev-dev libv4l-dev
+      - name: clang ${{ env.LLVM_VERSION }} (required by webrtc-sys)
+        run: |
+          root="/opt/llvm-$LLVM_VERSION"
+          url="https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+          sudo mkdir -p "$root"
+          curl -fsSL --retry 3 "$url" | sudo tar -xJ --strip-components=1 -C "$root"
+          echo "CC=$root/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$root/bin/clang++" >> "$GITHUB_ENV"
+          echo "$root/bin" >> "$GITHUB_PATH"
+      - name: build
+        run: cargo build --locked --release -p mvid-app
+      - name: tarball
+        run: |
+          name="mvid-app-$VERSION-linux-x86_64"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          install -m 0755 target/release/mvid-app "$stage/mvid-app"
+          cp packaging/linux/mvid-app.desktop "$stage/"
+          bash scripts/stage-notices.sh --app --strict "$stage"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-app-linux
+          path: dist/mvid-app-${{ env.VERSION }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Server bridge
+  # ---------------------------------------------------------------------------
+  bridge:
+    name: bridge (${{ matrix.arch }})
+    needs: [version, licenses]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-22.04 }
+          - { arch: aarch64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-licenses
+          path: .
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - name: build
+        run: cargo build --locked --release -p mvid-bridge
+      - name: tarball
+        run: |
+          name="mvid-bridge-$VERSION-linux-${{ matrix.arch }}"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          install -m 0755 target/release/mvid-bridge "$stage/mvid-bridge"
+          cp deploy/mvid-bridge.example.toml "$stage/"
+          bash scripts/stage-notices.sh "$stage"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-bridge-${{ matrix.arch }}
+          path: dist/mvid-bridge-${{ env.VERSION }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  bridge-image:
+    name: bridge container image (ghcr.io)
+    needs: version
+    # Tag refs only, so a branch run can never overwrite a release tag.
+    if: >-
+      github.ref_type == 'tag' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish_bridge_image) ||
+       vars.PUBLISH_BRIDGE_IMAGE == 'true')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/mvid-bridge
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ needs.version.outputs.version }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: deploy/bridge.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # ---------------------------------------------------------------------------
+  # Draft release with all assets + SHA256SUMS
+  # ---------------------------------------------------------------------------
+  release:
+    name: draft GitHub release
+    needs: [version, licenses, plugin-bundle, app-macos, app-windows, app-linux, bridge]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-licenses
+          path: assets
+      - name: checksums
+        run: |
+          cp LICENSE THIRD_PARTY_NOTICES.md assets/
+          cd assets
+          # The app updater refuses to install an asset without its line here.
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        if: github.ref_type == 'tag'
+        with:
+          draft: true
+          # Only X.Y.Z-suffix tags are prereleases: GitHub's /releases/latest (the
+          # plugin's compiled-in download link) skips prereleases.
+          prerelease: ${{ contains(needs.version.outputs.version, '-') }}
+          name: mvid ${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: assets/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref_type != 'tag'
+        with:
+          name: all-release-assets
+          path: assets/

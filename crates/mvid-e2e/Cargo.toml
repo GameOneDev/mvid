@@ -1,0 +1,29 @@
+[package]
+name = "mvid-e2e"
+description = "End-to-end tests: real plugin core/worker over a real Mumble connection (mvid-devserver), real bridge and real app controllers, minus the Mumble GUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+
+[dependencies]
+mvid-proto = { path = "../mvid-proto", features = ["crypto"] }
+mvid-mumble = { path = "../mvid-mumble" }
+mvid-plugin = { path = "../mvid-plugin" }
+mvid-devserver = { path = "../mvid-devserver" }
+interprocess = { version = "2.4.10", features = ["tokio"] }
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+mvid-app = { path = "../mvid-app" }
+mvid-bridge = { path = "../mvid-bridge" }
+livekit-api = { version = "=0.11.0", default-features = false, features = ["access-token"] }
+tempfile = "3.20"
+tokio-util = "0.7"

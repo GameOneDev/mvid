@@ -1,0 +1,36 @@
+# Normalize line endings: LF in the repository and in working trees.
+* text=auto eol=lf
+
+# Windows-only files keep CRLF in working trees.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+*.iss  text eol=crlf
+
+# Shell scripts must stay LF even on Windows checkouts (Git Bash, CI).
+*.sh   text eol=lf
+
+Cargo.lock linguist-generated=true
+crates/mvid-plugin/src/ffi_generated.rs linguist-generated=true
+vendor/** linguist-vendored=true
+
+# Binary files
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.ico    binary
+*.icns   binary
+*.webp   binary
+*.pdf    binary
+*.zip    binary
+*.gz     binary
+*.xz     binary
+*.dylib  binary
+*.so     binary
+*.dll    binary
+*.exe    binary
+*.a      binary
+*.lib    binary
+*.p12    binary
+*.mumble_plugin binary

@@ -1,0 +1,29 @@
+[package]
+name = "mvid-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared wire contract of mvid (video and screen sharing for Mumble): plugin-data signals, framing, reliable transport, IPC messages and token sealing. No I/O."
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published to crates.io (path dependencies, released as binaries).
+publish = false
+
+[dependencies]
+ciborium = "0.2.2"
+crypto_box = { version = "0.9.1", features = ["seal", "std", "getrandom"], optional = true }
+flate2 = "1.1.11"
+# Release contract (release.rs); re-exported as `release::Version`.
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[features]
+crypto = ["dep:crypto_box"]

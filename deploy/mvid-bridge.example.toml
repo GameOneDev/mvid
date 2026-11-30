@@ -1,0 +1,121 @@
+# mvid-bridge configuration for the docker compose deployment.
+# Copy to deploy/mvid-bridge.toml and edit. docker-compose.yml mounts it
+# read-only at /etc/mvid-bridge/config.toml.
+#
+# The schema is strict: unknown sections or keys are an error. Check the file
+# before starting the bridge:
+#   docker compose run --rm --no-deps mvid-bridge check-config
+#
+# Only these three settings can come from the environment instead of this file
+# (non-empty values win over the file). docker-compose.yml passes the LiveKit
+# ones from .env, so the secret lives only there:
+#   MVID_LIVEKIT_API_KEY, MVID_LIVEKIT_API_SECRET, MVID_MUMBLE_PASSWORD
+# Everything else, including [livekit] public_url, must be set here.
+
+[mumble]
+# Murmur to join as a bot. With `docker compose --profile test`, use
+# host = "mumble-server".
+host = "mumble.example.org"
+port = 64738
+
+# Bot user name (must be unique on the server). Registering this name on the
+# server reserves it for the bot's certificate. See docs/ADMIN.md.
+username = "mvid-bridge"
+
+# Server password, if the server has one (or MVID_MUMBLE_PASSWORD).
+# password = "server password"
+
+# Persistent client certificate (PEM). Created on first start if both the
+# certificate and the key are missing; the key path defaults to key.pem next
+# to it. Keep it in the bridge-data volume: /etc/mvid-bridge is read-only.
+# Its SHA-1 (what Mumble calls the certificate hash) is what clients trust:
+# put `mvid:v1;h=<hash>` in the root channel description.
+#   docker compose run --rm --no-deps mvid-bridge gen-cert
+# creates it ahead of time and prints the hash and the tag. Back the volume
+# up: a new certificate means a new hash, and every user has to trust the
+# bridge again.
+cert_path = "/var/lib/mvid-bridge/cert.pem"
+# key_path = "/var/lib/mvid-bridge/key.pem"
+
+# Pin the Murmur server certificate: the hex SHA-1 of its DER certificate
+# (colons allowed), the same value Mumble shows in its certificate dialog.
+#   openssl s_client -connect HOST:64738 </dev/null 2>/dev/null \
+#     | openssl x509 -outform DER | shasum -a 1
+# Set this for Murmur's default self-signed certificate. Without a pin the
+# bridge verifies the certificate against the public CA roots (WebPKI) for
+# `host`, which only works if Murmur has a CA-signed certificate (for example
+# Let's Encrypt). There is no trust-on-first-use: an unpinned self-signed
+# Murmur is refused. When the certificate changes, update the pin.
+# server_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+
+# Accept ANY server certificate when no pin is set. Development and the
+# throwaway --profile test Murmur only; ignored when server_cert_sha1 is set.
+accept_invalid_cert = false
+
+[livekit]
+# Public WebSocket URL clients connect to, sent in every bridge-hello and
+# token reply. Must be wss://<LIVEKIT_DOMAIN from .env> (ws:// only for local
+# tests). compose does NOT fill this in from .env.
+public_url = "wss://lk.example.org"
+
+# Where the bridge itself reaches the LiveKit RoomService API. Inside the
+# compose network this is the plain HTTP port. Default: public_url with
+# wss -> https.
+api_url = "http://livekit:7880"
+
+# API key name and secret. They must match livekit-server's keys (LIVEKIT_KEYS
+# from .env) and webhook.api_key in livekit.yaml. compose passes both from
+# .env as MVID_LIVEKIT_API_KEY / MVID_LIVEKIT_API_SECRET, which override the
+# values here, so leave the secret out of this file.
+api_key = "mvid"
+# api_secret = "..."
+
+# Lifetime of minted join tokens (10..=86400 s). Short, because a token only
+# needs to last until the client has joined. The client asks again when it
+# reconnects or changes channel.
+token_ttl_secs = 120
+
+# HTTP listener for LiveKit webhooks (POST /livekit/webhook) and health checks
+# (GET /healthz). livekit.yaml webhook.urls must point at
+# http://mvid-bridge:8090/livekit/webhook. Requests are verified with the API
+# key and secret, so this can stay plain HTTP on the internal network. Do not
+# publish it to the internet.
+webhook_listen = "0.0.0.0:8090"
+
+[bridge]
+# Stable per-server part of room names: mvid-<server_key>-ch<channel id>
+# (ASCII letters and digits, at most 16 are used). Default: the first 16 hex
+# digits of server_cert_sha1, else of the bridge's own certificate hash. Set
+# it explicitly if Murmur's certificate rotates (Let's Encrypt), so room names
+# stay stable.
+# server_key = "myserver"
+
+# Re-announce the bridge to everyone this often (seconds, >= 10; one message
+# per 100 users). The bridge also announces right after it connects and to
+# users who connect; a client whose app started after it joined finds the
+# bridge at the latest after this long.
+announce_interval_secs = 60
+
+# Channels in which tokens are issued, as channel ids or exact names.
+# Default (unset): all channels. An empty list disables tokens everywhere.
+# allowed_channels = [0, "Gaming"]
+
+# Refuse tokens to users without a client certificate (reason
+# "cert_required"). Their LiveKit identities would all be s<session>-nocert,
+# which the channel check cannot tell apart.
+require_cert = true
+
+# Token requests allowed per Mumble session per minute (client retransmissions
+# of the same request are not counted).
+token_requests_per_minute = 10
+
+# Users connecting within this window get one combined announcement (ms).
+join_batch_window_ms = 2000
+
+# Outbound plugin messages per second and burst. Murmur rate-limits the bot
+# like any client and silently drops the excess. These MUST NOT exceed the
+# server's pluginmessagelimit / pluginmessageburst in mumble-server.ini.
+# Murmur's built-in defaults are 4 / 15; some packaged ini files set 1 / 5, in
+# which case use pacer_rate = 1.0 and pacer_burst = 4.0.
+pacer_rate = 2.0
+pacer_burst = 8.0

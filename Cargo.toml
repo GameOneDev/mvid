@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mvid-proto",
+    "crates/mvid-mumble",
+    "crates/mvid-plugin",
+    "crates/mvid-bridge",
+    "crates/mvid-devserver",
+    "crates/mvid-app", "crates/mvid-e2e",
+]
+# Locally patched crates.io packages (see [patch.crates-io] below).
+exclude = ["vendor/livekit-0.12.1"]
+
+# livekit 0.12.1 + one patch: TrackPublishOptions::stereo, so SFU screen-share
+# audio stays stereo (vendor/livekit-0.12.1/MVID-PATCH.md,
+# docs/design/audio-streaming.md).
+[patch.crates-io]
+livekit = { path = "vendor/livekit-0.12.1" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["GameOneDev and mvid contributors"]
+repository = "https://github.com/GameOneDev/mvid"
+homepage = "https://github.com/GameOneDev/mvid"
+readme = "README.md"
+keywords = ["mumble", "webrtc", "screen-sharing", "video", "voip"]
+categories = ["multimedia::video", "network-programming"]
+# Minimum supported Rust (edition 2024); keep in sync with docs/DEVELOPING.md and deploy/bridge.Dockerfile.
+rust-version = "1.92"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Optimize the UI/rendering dependencies in debug builds too: unoptimized,
+# egui/epaint and wgpu make a debug mvid-app use several times the CPU of a
+# release build while showing video. Listed by name rather than "*" so that
+# webrtc-sys/scratch keep their build directories (a profile change there
+# would download libwebrtc again into every existing target dir). Workspace
+# crates stay at opt-level 0. Ship release builds
+# (scripts/bundle-macos-app.sh --build).
+[profile.dev.package.ecolor]
+opt-level = 2
+[profile.dev.package.emath]
+opt-level = 2
+[profile.dev.package.epaint]
+opt-level = 2
+[profile.dev.package.egui]
+opt-level = 2
+[profile.dev.package.egui-wgpu]
+opt-level = 2
+[profile.dev.package.egui-winit]
+opt-level = 2
+[profile.dev.package.eframe]
+opt-level = 2
+[profile.dev.package.wgpu]
+opt-level = 2
+[profile.dev.package.wgpu-core]
+opt-level = 2
+[profile.dev.package.wgpu-hal]
+opt-level = 2
+[profile.dev.package.naga]
+opt-level = 2
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 2
+[profile.dev.package.bytemuck]
+opt-level = 2

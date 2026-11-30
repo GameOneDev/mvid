@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for mvid.app (scripts/bundle-macos-app.sh
+  signs with the hardened runtime option and this file as entitlements).
+
+  * com.apple.security.device.camera: required under the hardened runtime
+    to access the camera at all (in addition to NSCameraUsageDescription and
+    the user's TCC consent).
+  * Screen recording has no entitlement; it is governed only by TCC
+    (System Settings > Privacy & Security > Screen & System Audio Recording).
+  * No microphone entitlement: voice stays in Mumble and the microphone is
+    never opened.
+  * Screen-share audio (Core Audio process taps) has no entitlement either:
+    TCC "System Audio Recording" plus NSAudioCaptureUsageDescription in
+    Info.plist. The app is not sandboxed, so nothing else is needed.
+
+  Deliberately NOT included (default omit):
+  * com.apple.security.cs.allow-jit / allow-unsigned-executable-memory:
+    it is UNVERIFIED whether libwebrtc (statically linked via webrtc-sys)
+    needs JIT or writable+executable memory. Nothing known to us in the
+    WebRTC video pipeline does. Only add it if a hardened, notarized build
+    crashes with a code-signing (EXC_BAD_ACCESS / CODESIGNING) fault, e.g.:
+      <key>com.apple.security.cs.allow-jit</key><true/>
+  * com.apple.security.cs.disable-library-validation: not needed, the app
+    loads no third-party dylibs (libwebrtc is linked statically).
+  * App Sandbox: not enabled (local IPC socket to the Mumble plugin lives in
+    a shared temp dir, and the app is distributed outside the App Store).
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+</dict>
+</plist>

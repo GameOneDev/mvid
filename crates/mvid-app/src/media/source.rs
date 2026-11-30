@@ -1,0 +1,432 @@
+//! Local video sources: a capture thread feeding a libwebrtc
+//! [`NativeVideoSource`], plus a low-rate local preview.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use livekit::rtc_engine::lk_runtime::LkRuntime;
+use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+use livekit::webrtc::prelude::*;
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use mvid_proto::StreamKind;
+
+use super::{FrameSink, TileKey};
+
+/// Live caps on what a source sends: picture height (frames are scaled
+/// down to it) and frame rate (capture loops pace themselves by it). Shared
+/// with the controller, which changes them when the settings change.
+#[derive(Debug)]
+pub struct CaptureLimits {
+    max_height: AtomicU32,
+    max_fps: AtomicU32,
+}
+
+impl CaptureLimits {
+    /// `max_height` 0 = no cap.
+    pub fn new(max_height: u32, max_fps: u32) -> Arc<Self> {
+        Arc::new(Self {
+            max_height: AtomicU32::new(max_height),
+            max_fps: AtomicU32::new(max_fps.clamp(1, 60)),
+        })
+    }
+
+    pub fn set(&self, max_height: u32, max_fps: u32) {
+        self.max_height.store(max_height, Ordering::Relaxed);
+        self.max_fps.store(max_fps.clamp(1, 60), Ordering::Relaxed);
+    }
+
+    pub fn max_height(&self) -> u32 {
+        self.max_height.load(Ordering::Relaxed)
+    }
+
+    pub fn max_fps(&self) -> u32 {
+        self.max_fps.load(Ordering::Relaxed).clamp(1, 60)
+    }
+
+    /// Time between captured frames.
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / f64::from(self.max_fps()))
+    }
+}
+
+/// Called once, from the capture thread, when the first frame is pushed.
+pub type LiveFn = Arc<dyn Fn() + Send + Sync>;
+
+/// What a capture thread pushes frames into.
+#[derive(Clone)]
+pub struct FrameOut {
+    source: NativeVideoSource,
+    preview: Option<Arc<dyn FrameSink>>,
+    tile: TileKey,
+    preview_interval: Duration,
+    last_preview: Arc<parking_lot::Mutex<Option<Instant>>>,
+    live: Arc<AtomicBool>,
+    on_live: Option<LiveFn>,
+    limits: Option<Arc<CaptureLimits>>,
+}
+
+impl FrameOut {
+    /// Create an output for `kind`. Preview frames (if a sink is given) are
+    /// delivered at most every `preview_interval`.
+    pub fn new(
+        source: NativeVideoSource,
+        kind: StreamKind,
+        preview: Option<Arc<dyn FrameSink>>,
+        preview_interval: Duration,
+    ) -> Self {
+        Self {
+            source,
+            preview,
+            tile: TileKey::local(kind),
+            preview_interval,
+            last_preview: Arc::new(parking_lot::Mutex::new(None)),
+            live: Arc::new(AtomicBool::new(false)),
+            on_live: None,
+            limits: None,
+        }
+    }
+
+    /// Apply `limits` to pushed frames (size) and report their rate.
+    pub fn with_limits(mut self, limits: Arc<CaptureLimits>) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    /// Frame interval of the limits, or `default_fps` without limits.
+    pub fn interval(&self, default_fps: u32) -> Duration {
+        match &self.limits {
+            Some(l) => l.interval(),
+            None => Duration::from_secs_f64(1.0 / f64::from(default_fps.clamp(1, 60))),
+        }
+    }
+
+    /// Call `f` once when the first frame is pushed.
+    pub fn with_on_live(mut self, f: LiveFn) -> Self {
+        self.on_live = Some(f);
+        self
+    }
+
+    /// Whether at least one frame was pushed.
+    pub fn is_live(&self) -> bool {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    /// Push one I420 frame to the encoder (and maybe the preview).
+    pub fn push(&self, mut buffer: I420Buffer) {
+        if let Some(l) = &self.limits {
+            let (w, h) = (buffer.width(), buffer.height());
+            let (nw, nh) = crate::settings::capped_size(w, h, l.max_height());
+            if (nw, nh) != (w, h) && nw > 0 && nh > 0 {
+                buffer = buffer.scale(nw as i32, nh as i32);
+            }
+        }
+        if let Some(p) = &self.preview {
+            let now = Instant::now();
+            let mut last = self.last_preview.lock();
+            if last.is_none_or(|t| now.duration_since(t) >= self.preview_interval) {
+                *last = Some(now);
+                drop(last);
+                p.on_frame(self.tile, &buffer);
+            }
+        }
+        // timestamp_us = 0: libwebrtc stamps the frame with the capture time.
+        let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+        self.source.capture_frame(&frame);
+        if !self.live.swap(true, Ordering::SeqCst)
+            && let Some(f) = &self.on_live
+        {
+            f();
+        }
+    }
+
+    /// Remove the preview tile (source stopped).
+    pub fn end_preview(&self) {
+        if let Some(p) = &self.preview {
+            p.on_end(self.tile);
+        }
+    }
+}
+
+/// Options of [`LocalVideo::start_with`].
+pub struct SourceOptions<'a> {
+    pub kind: StreamKind,
+    pub label: &'a str,
+    /// Declared to libwebrtc; LiveKit sizes SFU layers from it.
+    pub resolution: VideoResolution,
+    /// libwebrtc's screencast content type (text-friendly encoding, keeps
+    /// resolution by default). Fixed for the life of the source.
+    pub is_screencast: bool,
+    pub limits: Option<Arc<CaptureLimits>>,
+}
+
+/// Error reporting from a capture thread.
+pub type ErrorFn = Arc<dyn Fn(String) + Send + Sync>;
+
+/// A running local source: its libwebrtc source/track and capture thread.
+pub struct LocalVideo {
+    kind: StreamKind,
+    source: NativeVideoSource,
+    track: RtcVideoTrack,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    out: FrameOut,
+    label: String,
+}
+
+impl LocalVideo {
+    /// Start a source. `run` is executed on a dedicated thread and must
+    /// return soon after `stop` becomes true. Must be called from within a
+    /// tokio runtime (libwebrtc's source spawns a keepalive task).
+    pub fn start<F>(
+        kind: StreamKind,
+        label: &str,
+        resolution: VideoResolution,
+        preview: Option<Arc<dyn FrameSink>>,
+        run: F,
+    ) -> std::io::Result<Self>
+    where
+        F: FnOnce(FrameOut, Arc<AtomicBool>) + Send + 'static,
+    {
+        Self::start_with_live(kind, label, resolution, preview, None, run)
+    }
+
+    /// Like [`LocalVideo::start`]; `on_live` is called (from the capture
+    /// thread) when the source produces its first frame. Sources such as the
+    /// macOS screen picker or a camera permission prompt may take long, or
+    /// never get there, so announce the stream only from that point on.
+    pub fn start_with_live<F>(
+        kind: StreamKind,
+        label: &str,
+        resolution: VideoResolution,
+        preview: Option<Arc<dyn FrameSink>>,
+        on_live: Option<LiveFn>,
+        run: F,
+    ) -> std::io::Result<Self>
+    where
+        F: FnOnce(FrameOut, Arc<AtomicBool>) + Send + 'static,
+    {
+        Self::start_with(
+            SourceOptions {
+                kind,
+                label,
+                resolution,
+                is_screencast: kind == StreamKind::Screen,
+                limits: None,
+            },
+            preview,
+            on_live,
+            run,
+        )
+    }
+
+    /// Like [`LocalVideo::start_with_live`], with all options.
+    pub fn start_with<F>(
+        opts: SourceOptions<'_>,
+        preview: Option<Arc<dyn FrameSink>>,
+        on_live: Option<LiveFn>,
+        run: F,
+    ) -> std::io::Result<Self>
+    where
+        F: FnOnce(FrameOut, Arc<AtomicBool>) + Send + 'static,
+    {
+        let SourceOptions {
+            kind,
+            label,
+            resolution,
+            is_screencast,
+            limits,
+        } = opts;
+        let source = NativeVideoSource::new(resolution, is_screencast);
+        let factory = LkRuntime::instance();
+        let track = factory
+            .pc_factory()
+            .create_video_track(&format!("mvid-{}", kind.as_str()), source.clone());
+        let mut out = FrameOut::new(source.clone(), kind, preview, Duration::from_millis(100));
+        if let Some(f) = on_live {
+            out = out.with_on_live(f);
+        }
+        if let Some(l) = limits {
+            out = out.with_limits(l);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let out = out.clone();
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name(format!("mvid-{}-capture", kind.as_str()))
+                .spawn(move || run(out, stop))?
+        };
+        tracing::info!(kind = kind.as_str(), label, "local source started");
+        Ok(Self {
+            kind,
+            source,
+            track,
+            stop,
+            thread: Some(thread),
+            out,
+            label: label.to_string(),
+        })
+    }
+
+    pub fn kind(&self) -> StreamKind {
+        self.kind
+    }
+
+    /// Human-readable description (e.g. "Test pattern").
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The libwebrtc source (for publishing to a LiveKit room).
+    pub fn source(&self) -> NativeVideoSource {
+        self.source.clone()
+    }
+
+    /// Track for raw P2P peer connections.
+    pub fn track(&self) -> RtcVideoTrack {
+        self.track.clone()
+    }
+
+    /// Whether the source has produced a frame.
+    pub fn is_live(&self) -> bool {
+        self.out.is_live()
+    }
+
+    /// Whether the capture thread has exited (e.g. capture failed).
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Stop the capture thread and wait for it.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            tracing::error!(kind = self.kind.as_str(), "capture thread panicked");
+        }
+        self.out.end_preview();
+    }
+}
+
+impl Drop for LocalVideo {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Sleep in small steps until `deadline` or until `stop` is set. Returns
+/// false if stopped.
+pub fn sleep_until(deadline: Instant, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Sizes(parking_lot::Mutex<Vec<(u32, u32)>>);
+    impl FrameSink for Sizes {
+        fn on_frame(&self, _tile: TileKey, b: &dyn VideoBuffer) {
+            self.0.lock().push((b.width(), b.height()));
+        }
+        fn on_end(&self, _tile: TileKey) {}
+    }
+
+    /// Frames above the height cap are scaled down (aspect kept); the cap
+    /// and rate can change while the source runs.
+    #[tokio::test]
+    async fn limits_scale_frames_live() {
+        let src = NativeVideoSource::new(
+            VideoResolution {
+                width: 64,
+                height: 36,
+            },
+            false,
+        );
+        let sink = Arc::new(Sizes::default());
+        let limits = CaptureLimits::new(360, 15);
+        let out = FrameOut::new(src, StreamKind::Camera, Some(sink.clone()), Duration::ZERO)
+            .with_limits(limits.clone());
+        assert_eq!(out.interval(30), Duration::from_secs_f64(1.0 / 15.0));
+        out.push(I420Buffer::new(1280, 720));
+        limits.set(0, 60);
+        out.push(I420Buffer::new(1280, 720));
+        limits.set(1080, 0);
+        out.push(I420Buffer::new(640, 360));
+        assert_eq!(limits.max_fps(), 1);
+        assert_eq!(*sink.0.lock(), vec![(640, 360), (1280, 720), (640, 360)]);
+        let plain = FrameOut::new(
+            NativeVideoSource::new(
+                VideoResolution {
+                    width: 4,
+                    height: 4,
+                },
+                false,
+            ),
+            StreamKind::Camera,
+            None,
+            Duration::ZERO,
+        );
+        assert_eq!(plain.interval(10), Duration::from_millis(100));
+    }
+
+    /// `on_live` fires once, only after the first frame (not when the
+    /// capture thread starts, e.g. while a system picker is still open).
+    #[tokio::test]
+    async fn live_only_after_first_frame() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let v = LocalVideo::start_with_live(
+            StreamKind::Screen,
+            "t",
+            VideoResolution {
+                width: 16,
+                height: 16,
+            },
+            None,
+            Some(Arc::new(move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+            })),
+            move |out, stop| {
+                // "Picker open": wait until told to produce frames.
+                if go_rx.recv().is_err() {
+                    return;
+                }
+                for _ in 0..3 {
+                    out.push(I420Buffer::new(16, 16));
+                }
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!v.is_live());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        go_tx.send(()).unwrap();
+        let t0 = Instant::now();
+        while !v.is_live() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(v.is_live());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(v);
+    }
+}

@@ -1,0 +1,51 @@
+# mvid-bridge configuration. Copy to mvid-bridge.toml and adjust.
+# Secrets can come from the environment instead of this file:
+#   MVID_LIVEKIT_API_KEY, MVID_LIVEKIT_API_SECRET, MVID_MUMBLE_PASSWORD
+# Relative paths are resolved against this file's directory.
+
+[mumble]
+host = "mumble.example.org"
+port = 64738
+username = "mvid-bridge"
+# password = "server password"
+# Client certificate; created on first run (or with `mvid-bridge gen-cert`).
+cert_path = "state/cert.pem"
+# key_path = "state/key.pem"            # default: derived from cert_path
+# SHA-1 of the Murmur server certificate (hex, colons allowed). Recommended.
+# server_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+# Accept any server certificate when no pin is set. Development only.
+accept_invalid_cert = false
+
+[livekit]
+# URL clients connect to.
+public_url = "wss://sfu.example.org"
+# RoomService base URL; default: public_url with wss -> https.
+# api_url = "http://livekit:7880"
+api_key = "APIxxxxxxxx"
+# api_secret = "..."                    # prefer MVID_LIVEKIT_API_SECRET
+token_ttl_secs = 120
+# Webhook + health server. Point LiveKit's `webhook.urls` at
+# http://<this host>:8090/livekit/webhook (same api_key).
+webhook_listen = "0.0.0.0:8090"
+
+[bridge]
+# Stable key used in room names (mvid-<key>-ch<channel id>).
+# Default: first 16 hex digits of server_cert_sha1, else of the bridge's own cert hash.
+# server_key = "myserver"
+# Re-announce the bridge to everyone (one message per 100 users). Clients whose
+# app started after they joined find the bridge at the latest after this long.
+announce_interval_secs = 60
+# Restrict token issuing to some channels (ids or exact names). Default: all.
+# allowed_channels = [0, "Gaming"]
+# Refuse tokens to users without a client certificate. Their identities would
+# all be s<session>-nocert, which the webhook check cannot tell apart.
+require_cert = true
+# Per user. Client retransmissions of the same request are not counted.
+token_requests_per_minute = 10
+join_batch_window_ms = 2000
+# Outbound plugin messages. These MUST NOT exceed the server's
+# pluginmessagelimit / pluginmessageburst in mumble-server.ini: Murmur drops
+# the excess silently. Built-in Murmur defaults are 4 / 15; some packaged ini
+# files set 1 / 5, in which case use pacer_rate = 1.0 and pacer_burst = 4.0.
+pacer_rate = 2.0
+pacer_burst = 8.0

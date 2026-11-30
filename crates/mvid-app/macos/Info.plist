@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for mvid-app.app/Contents/Info.plist (bundle layout:
+     Contents/MacOS/mvid-app). The usage descriptions are mandatory: macOS
+     terminates a process that opens the camera without NSCameraUsageDescription.
+     CFBundleURLTypes registers the mvid:// scheme used by the plugin. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>mvid</string>
+    <key>CFBundleDisplayName</key>
+    <string>mvid</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.mvid.app</string>
+    <key>CFBundleExecutable</key>
+    <string>mvid-app</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.3</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>mvid shows your camera to people in your Mumble channel when you turn the camera on.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>mvid does not record audio; Mumble handles voice.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>mvid shares the screen or window you pick with people in your Mumble channel.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>mvid launch link</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>mvid</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

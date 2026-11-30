@@ -1,0 +1,12 @@
+# Build-context excludes for deploy/bridge.Dockerfile (BuildKit reads
+# <Dockerfile>.dockerignore next to the Dockerfile).
+.git
+target
+target-*
+dist
+**/._*
+**/.DS_Store
+*.mumble_plugin
+deploy/.env
+deploy/mvid-bridge.toml
+deploy/certs

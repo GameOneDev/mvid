@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      # Patch/minor updates of ordinary crates in one PR.
+      cargo-minor:
+        update-types: [minor, patch]
+        exclude-patterns:
+          # LiveKit crates are pinned exactly (=x.y.z) on purpose: they break
+          # APIs between minor versions. They get separate PRs; review and
+          # test them by hand (all of livekit/libwebrtc/webrtc-sys together).
+          - "livekit*"
+          - "libwebrtc"
+          - "webrtc-sys*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Template for the manifest.xml inside mvid.mumble_plugin.
+  Filled in by scripts/package-plugin.sh:
+    @VERSION@  -> workspace version (X.Y.Z) from the root Cargo.toml
+    @ASSETS@   -> one <plugin os="..." arch="...">path</plugin> line per
+                  platform library that is present in dist/plugin/
+
+  Format: Mumble plugin bundle manifest v1.0.0 (Mumble >= 1.4), see
+  mumble-voip/mumble docs/dev/plugins/Bundling.md and
+  src/mumble/PluginManifest.cpp. Mumble matches (os, arch) against its own
+  compile-time MUMBLE_TARGET_OS / MUMBLE_TARGET_ARCH by exact string compare:
+    os   : windows | linux | macos
+    arch : x86 | x64 | arm64 | ... and on macOS whatever CMake's
+           CMAKE_OSX_ARCHITECTURES produced: "arm64", "x86_64", or
+           "universal" (multi-arch builds). Hence the macOS library is listed
+           under arm64, x86_64, x64 and universal.
+  Paths are relative to this file, use forward slashes, are case-sensitive and
+  must not start with "./". Library file names carry no version number so
+  that updates replace the previous file.
+-->
+<bundle version="1.0.0">
+  <assets>
+@ASSETS@
+  </assets>
+  <name>mvid</name>
+  <version>@VERSION@</version>
+</bundle>

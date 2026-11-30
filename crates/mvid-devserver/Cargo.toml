@@ -1,0 +1,48 @@
+[package]
+name = "mvid-devserver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal Mumble server for local development and automated tests of mvid (TCP control + tunnelled voice, plugin data with Murmur rate limiting)."
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published to crates.io (path dependencies, released as binaries).
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mvid-devserver"
+path = "src/bin/mvid-devserver.rs"
+
+[dependencies]
+mvid-mumble = { path = "../mvid-mumble" }
+mvid-proto = { path = "../mvid-proto" }
+anyhow = "1.0"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
+getrandom = "0.3.4"
+prost = "0.14.1"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0.12"
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+tokio-util = { version = "0.7.16", features = ["codec", "rt"] }
+toml = "0.9"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+
+[build-dependencies]
+prost-build = "0.14.1"
+protoc-bin-vendored = "3.1"
+
+[dev-dependencies]
+tempfile = "3.20"
+tokio = { version = "1.47", features = ["full", "test-util"] }

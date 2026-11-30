@@ -1,0 +1,40 @@
+[package]
+name = "mvid-mumble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async (tokio) implementation of the Mumble TCP control protocol: codec, typed messages, TLS/certificates, a bot client and server-side helpers."
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published to crates.io (path dependencies, released as binaries).
+publish = false
+
+[dependencies]
+mvid-proto = { path = "../mvid-proto" }
+bytes = "1.10"
+futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
+hex = "0.4.3"
+prost = "0.14.1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+sha1 = "0.10.6"
+thiserror = "2.0.12"
+tokio = { version = "1.47", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
+tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-util = { version = "0.7.16", features = ["codec"] }
+tracing = "0.1.41"
+webpki-roots = "1.0"
+
+[build-dependencies]
+prost-build = "0.14.1"
+protoc-bin-vendored = "3.1"
+
+[dev-dependencies]
+tempfile = "3.20"
+tokio = { version = "1.47", features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }

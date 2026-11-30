@@ -1,0 +1,50 @@
+[package]
+name = "mvid-bridge"
+description = "mvid SFU bridge: Mumble bot that hands out LiveKit tokens to mvid clients and keeps LiveKit rooms in sync with Mumble channels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published to crates.io (path dependencies, released as binaries).
+publish = false
+
+[lib]
+name = "mvid_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mvid-bridge"
+path = "src/main.rs"
+
+[dependencies]
+mvid-proto = { path = "../mvid-proto", features = ["crypto"] }
+mvid-mumble = { path = "../mvid-mumble" }
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+livekit-api = { version = "=0.11.0", default-features = false, features = ["services", "access-token", "webhooks", "rustls-tls-webpki-roots"] }
+rand = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
+tokio-util = "0.7"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
+sha2 = "0.10"
+http-body-util = "0.1"
+tempfile = "3.20"
+tokio = { version = "1.47", features = ["full", "test-util"] }
+tower = { version = "0.5", features = ["util"] }

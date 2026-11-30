@@ -1,0 +1,87 @@
+name: Bug report
+description: Something does not work as described in the docs.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please check the [troubleshooting table](https://github.com/GameOneDev/mvid/blob/main/docs/USER.md#troubleshooting) first.
+        **Security issues:** do not file them here; see [SECURITY.md](https://github.com/GameOneDev/mvid/blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start Mumble with the plugin enabled
+        2. Join a channel with another mvid user
+        3. Click "Share screen"
+        4. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      multiple: true
+      options:
+        - Mumble plugin
+        - mvid app
+        - mvid-bridge / LiveKit (server)
+        - Packaging / installer
+        - Documentation
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Connection mode
+      options:
+        - Direct (P2P)
+        - Server (SFU via mvid-bridge)
+        - Not sure / not applicable
+  - type: input
+    id: mvid-version
+    attributes:
+      label: mvid version
+      description: Plugin and app version (they must be from the same release), or the git commit if built from source.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: mumble-version
+    attributes:
+      label: Mumble version
+      description: Client version from Mumble's About dialog (and the server version if known).
+      placeholder: "Client 1.5.857 (x86_64), server 1.5.735"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: OS, version and CPU architecture. On Linux, also X11 or Wayland and the desktop.
+      placeholder: "macOS 15.2 (Apple Silicon) / Windows 11 x64 / Ubuntu 24.04 GNOME Wayland"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Remove anything private (IP addresses, user names, tokens) before pasting.
+        - **Plugin:** `mvid-plugin.log` in `$TMPDIR` (macOS), `%TEMP%` (Windows) or `~/.local/state/mvid/` (Linux). Start Mumble with `MVID_LOG=debug` for more detail.
+        - **App:** start it from a terminal with `RUST_LOG=debug` and copy the output.
+        - **Bridge:** `docker compose logs mvid-bridge` (set `RUST_LOG=debug,mvid_bridge=trace`).
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?

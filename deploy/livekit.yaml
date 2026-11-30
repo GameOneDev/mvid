@@ -1,0 +1,90 @@
+# livekit-server configuration for an mvid deployment (single node, no Redis).
+#
+# Key names follow livekit/livekit's config-sample.yaml. Values that are
+# secrets are NOT in this file:
+#   * API key/secret come from the LIVEKIT_KEYS environment variable
+#     ("<key>: <secret>"), which docker-compose.yml fills from .env.
+#   * webhook.api_key below is only the key *name* (not secret). It must equal
+#     LIVEKIT_API_KEY in .env (default "mvid").
+#
+# Started by docker-compose.yml as: livekit-server --config /etc/livekit.yaml
+
+# Signalling/API port (HTTP + WebSocket). Not published directly: Caddy
+# terminates TLS for wss://$LIVEKIT_DOMAIN and proxies to livekit:7880.
+port: 7880
+
+rtc:
+  # ICE over TCP, used when UDP is blocked. Must be reachable directly
+  # (no TLS, no load balancer). Publish 7881/tcp on the host and firewall.
+  tcp_port: 7881
+  # All WebRTC UDP traffic multiplexed on one port (port_range_start/end are
+  # then unused). Publish 7882/udp on the host and firewall. For many vCPUs a
+  # small range such as 7882-7889 spreads load; then publish the whole range.
+  udp_port: 7882
+  # Discover the public IP via STUN and advertise it in ICE candidates. Right
+  # for cloud VMs behind 1:1 NAT and for docker bridge networking with the
+  # ports above published 1:1. For a LAN-only test, set this to false and
+  # set node_ip to the host's LAN address.
+  use_external_ip: true
+  # node_ip: 192.0.2.10
+
+# No redis: section = single node mode (rooms live in this process).
+
+room:
+  # Rooms are created on first join with a token minted by mvid-bridge (one
+  # room per Mumble channel). Close a room this many seconds after it was
+  # created if nobody joined, and this many seconds after the last participant
+  # left.
+  auto_create: true
+  empty_timeout: 60
+  departure_timeout: 20
+  # enabled_codecs is left at LiveKit's defaults (VP8, VP9, AV1, H.264, Opus,
+  # RED, ...). mvid publishes VP8 for cameras and the app's prefer_codec
+  # (default vp8; vp9, av1 or h264) for screens; audio stays in Mumble and mvid
+  # tokens only allow the "camera" and "screen_share" sources.
+
+webhook:
+  # Key name used to sign webhook requests (must be one of the configured
+  # keys, i.e. equal to LIVEKIT_API_KEY). mvid-bridge verifies the signature.
+  api_key: mvid
+  urls:
+    # mvid-bridge's webhook endpoint on the internal compose network. The
+    # bridge removes participants whose current Mumble channel does not match
+    # the room (participant_joined), so stale tokens cannot be reused.
+    - http://mvid-bridge:8090/livekit/webhook
+
+logging:
+  level: info
+  # json: true
+
+# --- Optional: embedded TURN server ---------------------------------------
+# Helps clients behind restrictive firewalls that block UDP and port 7881 but
+# allow HTTPS (443/tcp). TURN/TLS needs its own hostname (e.g.
+# turn.example.org) with a certificate for it.
+#
+# Port 443 is already taken by Caddy in docker-compose.yml. Choose one:
+#   a) tls_port: 5349 (default) and publish 5349/tcp. Simple, but some
+#      corporate firewalls only allow 443.
+#   b) A second public IP for TURN, bound as <ip2>:443:5349 in compose.
+#   c) An L4 (SNI) proxy in front of 443 that routes turn.example.org to
+#      livekit:5349 and everything else to Caddy. Set external_tls: true if
+#      that proxy terminates TLS.
+# See docs/ADMIN.md, "TURN/TLS on port 443".
+#
+# Note: this embedded TURN only relays to this LiveKit server. mvid's direct
+# P2P mode cannot use it; P2P needs a general TURN server such as coturn,
+# configured in mvid-app.
+#
+# turn:
+#   enabled: true
+#   domain: turn.example.org
+#   tls_port: 5349            # 443 if nothing else listens on 443 (option b)
+#   udp_port: 3478            # TURN/UDP; publish 3478/udp
+#   # Certificate for `domain` (PEM). Mount it into the container, e.g. from
+#   # Caddy's data volume or certbot. Not needed with external_tls: true.
+#   cert_file: /certs/turn.example.org.crt
+#   key_file: /certs/turn.example.org.key
+#   # external_tls: true
+#   # Port range the TURN relay uses to reach the SFU.
+#   # relay_range_start: 30000
+#   # relay_range_end: 30100

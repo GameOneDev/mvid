@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Third-party actions are pinned to full commit SHAs (the tag they correspond
+# to is in the trailing comment). Dependabot keeps them up to date.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Crates that do not pull in libwebrtc: cheap to build everywhere.
+  CORE_CRATES: -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-bridge -p mvid-devserver
+  # Must match the LLVM that livekit/rust-sdks' CI installs (webrtc-sys needs
+  # clang >= 21 on Linux; Ubuntu 24.04 ships 18).
+  LLVM_VERSION: "21.1.8"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  scripts:
+    name: scripts + config syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh crates/mvid-plugin/scripts/*.sh
+      - name: bash -n
+        run: for f in scripts/*.sh crates/mvid-plugin/scripts/*.sh; do bash -n "$f"; done
+      - name: docker compose config
+        run: |
+          cp deploy/.env.example deploy/.env
+          docker compose -f deploy/docker-compose.yml --profile test config --quiet
+      - name: TOML / YAML / plist / XML syntax
+        run: |
+          python3 - <<'PY'
+          import glob, tomllib, yaml
+          for f in ["Cargo.toml", "deny.toml", "about.toml", "deploy/mvid-bridge.example.toml",
+                    "crates/mvid-bridge/mvid-bridge.example.toml", *glob.glob("crates/*/Cargo.toml")]:
+              tomllib.load(open(f, "rb"))
+          for f in ["deploy/livekit.yaml", "deploy/docker-compose.yml", ".github/dependabot.yml",
+                    *glob.glob(".github/workflows/*.yml"), *glob.glob(".github/ISSUE_TEMPLATE/*.yml")]:
+              yaml.safe_load(open(f))
+          PY
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils
+          xmllint --noout packaging/macos/entitlements.plist
+          sed -e 's/@[A-Z_]*@/x/g' packaging/macos/Info.plist.in | xmllint --noout -
+          sed -e 's/@VERSION@/0.0.0/; s/@ASSETS@//' packaging/plugin/manifest.xml.in | xmllint --noout -
+
+  check:
+    name: clippy + test core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+          targets: ${{ startsWith(matrix.os, 'macos') && 'x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: core
+      - name: clippy
+        shell: bash
+        run: cargo clippy --locked $CORE_CRATES --all-targets -- -D warnings
+      - name: test
+        shell: bash
+        run: cargo test --locked $CORE_CRATES
+      - name: test mvid-proto (crypto)
+        run: cargo test --locked -p mvid-proto --features crypto
+      - name: deploy config templates match mvid-bridge
+        if: runner.os == 'Linux'
+        run: bash scripts/check-deploy-config.sh
+      - name: plugin builds for x86_64 macOS (Mumble may be Intel-only)
+        if: runner.os == 'macOS'
+        run: cargo build --locked -p mvid-plugin --target x86_64-apple-darwin
+
+  # The whole workspace, including mvid-app (libwebrtc) and the end-to-end
+  # tests in mvid-e2e.
+  workspace:
+    name: workspace clippy + test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    env:
+      # headless_binary must not pass silently when the mvid-app binary is
+      # missing (cargo test --workspace builds it next to the test).
+      MVID_E2E_REQUIRE_APP_BINARY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          # Package list follows livekit/rust-sdks .github/workflows/builds.yml,
+          # plus PipeWire (Wayland screen capture), libclang (bindgen in
+          # nokhwa's V4L2 bindings) and libv4l/udev (camera).
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            lld pkg-config libssl-dev libasound2-dev libgl1-mesa-dev \
+            libglib2.0-dev libgbm-dev libdrm-dev libx11-dev libxext-dev libxfixes-dev \
+            libxdamage-dev libxrandr-dev libxcomposite-dev libva-dev \
+            libpipewire-0.3-dev libclang-dev libudev-dev libv4l-dev
+      - name: clang ${{ env.LLVM_VERSION }} (Linux, required by webrtc-sys)
+        if: runner.os == 'Linux'
+        run: |
+          root="/opt/llvm-$LLVM_VERSION"
+          url="https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+          sudo mkdir -p "$root"
+          curl -fsSL --retry 3 "$url" | sudo tar -xJ --strip-components=1 -C "$root"
+          echo "CC=$root/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$root/bin/clang++" >> "$GITHUB_ENV"
+          echo "$root/bin" >> "$GITHUB_PATH"
+      - name: libclang (Windows, for bindgen)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: workspace
+      # webrtc-sys downloads a prebuilt libwebrtc (115-280 MB zipped) into the
+      # `scratch` crate's OUT_DIR, which is wiped whenever `scratch` is
+      # rebuilt (rust-cache miss, toolchain update). Keep the zip in a cache of
+      # its own and hand the extracted copy to webrtc-sys via LK_CUSTOM_WEBRTC.
+      - name: Cache prebuilt libwebrtc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-${{ runner.os }}-${{ runner.arch }}-
+      - name: Fetch prebuilt libwebrtc (sets LK_CUSTOM_WEBRTC)
+        shell: bash
+        run: bash scripts/fetch-libwebrtc.sh
+      - name: build mvid-app
+        run: cargo build --locked -p mvid-app
+      - name: clippy (workspace)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: test (workspace)
+        run: cargo test --locked --workspace
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --all-features

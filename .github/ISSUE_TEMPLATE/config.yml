@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/GameOneDev/mvid/security/advisories/new
+    about: Please report security issues privately, not as a public issue (see SECURITY.md).
+  - name: Questions and ideas
+    url: https://github.com/GameOneDev/mvid/discussions
+    about: Ask questions and discuss ideas in GitHub Discussions.
+  - name: Server admin guide
+    url: https://github.com/GameOneDev/mvid/blob/main/docs/ADMIN.md
+    about: Running mvid-bridge and LiveKit next to your Mumble server.

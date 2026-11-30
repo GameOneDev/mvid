@@ -1,0 +1,46 @@
+# Cargo build output (CARGO_TARGET_DIR=target-<name> is used for parallel work)
+/target
+/target-*/
+/target-*
+**/*.rs.bk
+
+# Release/packaging output
+/dist/
+*.mumble_plugin
+/THIRD_PARTY_LICENSES.html
+
+# mvid-bridge runtime state (bot certificate/key) and local configs
+state/
+**/state/
+deploy/.env
+deploy/mvid-bridge.toml
+deploy/certs/
+/mvid-bridge.toml
+
+# Keys and certificates must never be committed (test fixtures are generated
+# at runtime)
+*.pem
+*.key
+*.p12
+*.pfx
+
+# macOS / exFAT
+.DS_Store
+._*
+.AppleDouble
+.Spotlight-V100
+.Trashes
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+\#*\#
+.#*
+
+# Local Claude Code settings
+.claude/settings.local.json
+/docs/research
