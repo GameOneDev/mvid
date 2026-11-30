@@ -136,7 +136,9 @@ share. That is normal.
   received from the server) only while you actually watch. Click a tile to
   enlarge it. The sound of a screen share plays through mvid while you
   watch it and stops when you stop watching; right-click the video for
-  **Mute stream audio** and **Volume** (0–200 %, kept until you close mvid).
+  **Mute stream audio** and **Volume** (0–200 %, kept until you close mvid;
+  the slider follows loudness: 50 % is about -18 dB, 5 % nearly silent,
+  above 100 % it amplifies up to 2x).
 - **Video stats.** Right-click a video (yours or someone else's) and choose
   **Show video stats**: a small overlay shows resolution and frame rate,
   bitrate, codec, packet loss, jitter, ping (round trip to the server in SFU mode, to the other person in P2P; "<1 ms" on a local network), dropped frames, the
@@ -171,6 +173,13 @@ right-click menu of a video). Changes apply at once and are saved.
   [Computer audio](#use). Turning it off stops the sound of a running share
   at once (the picture goes on); turning it on applies the next time you
   share.
+- **Encode my screen on the graphics card** (Windows, on by default): screen
+  shares are captured, converted and encoded as H.264 on the GPU (NVIDIA,
+  AMD or Intel hardware encoder) instead of the processor, which allows high
+  frame rates at large sizes. Without a usable hardware encoder mvid encodes
+  on the processor as before. Applies the next time you share.
+  `MVID_GPU_ENCODE=0` in mvid's environment turns it off;
+  `MVID_SCREEN_CAPTURE=webrtc` forces the older screen capture.
 - **Which camera** to use (by name; **↻** looks again after plugging one in).
 - **Keep screen awake while watching** (on by default): while somebody
   else's video is on screen, the display does not dim, sleep, start the
@@ -217,7 +226,8 @@ VP8; cameras use VP8. Text keeps the resolution and drops frames when the
 network is short; motion and the camera keep the frame rate and lower the
 resolution instead.
 
-**Advanced** (collapsed): per stream the maximum resolution, frame rate and
+**Advanced** (collapsed): per stream the maximum resolution, frame rate (up
+to 360 fps) and
 bitrate, the codec order (only codecs this computer can encode are listed),
 what to give up first when short of bandwidth, and simulcast (server mode
 only: several sizes at once, so the server can give each viewer what their
@@ -425,7 +435,7 @@ Useful keys:
   records that the "Help others watch this stream?" question was answered.
 - `[video]`: what the settings window edits (`screen_content`,
   `show_stats_all`, `keep_screen_awake` (default `true`), `share_audio`
-  (default `true`), and per stream `[video.screen]` / `[video.camera]` with
+  (default `true`), `gpu_encode` (default `true`, Windows), and per stream `[video.screen]` / `[video.camera]` with
   `quality = "auto" | "data_saver" | "balanced" | "best" | "custom"` and the
   `custom` values `max_height` (0 = as captured), `max_fps`,
   `max_bitrate_kbps`, `codecs`, `degradation`, `simulcast`). Older files with
