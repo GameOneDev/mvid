@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -183,10 +184,11 @@ impl Completion {
 /// COM must be initialised on this thread.
 unsafe fn activate_excluding(pid: u32) -> ::windows::core::Result<IAudioClient> {
     // SAFETY (whole block): documented WASAPI calls; `params` outlives the
-    // activation, and the PROPVARIANT only borrows it (no PropVariantClear).
+    // activation (leaked if it does not complete), and the PROPVARIANT only
+    // borrows it.
     unsafe {
         let event = Arc::new(OwnedHandle(CreateEventW(None, false, false, None)?));
-        let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -194,24 +196,30 @@ unsafe fn activate_excluding(pid: u32) -> ::windows::core::Result<IAudioClient> 
                     ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                 },
             },
-        };
-        let mut pv = PROPVARIANT::default();
+        });
+        // `windows`' PROPVARIANT clears itself on drop (PropVariantClear),
+        // which for VT_BLOB would CoTaskMemFree `pBlobData`: a pointer to
+        // `params`, which COM did not allocate: heap corruption (0xc0000374).
+        // Never drop it.
+        let mut pv = ManuallyDrop::new(PROPVARIANT::default());
         {
             let inner = &mut pv.Anonymous.Anonymous;
             inner.vt = VT_BLOB;
             inner.Anonymous.blob = BLOB {
                 cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                pBlobData: &params as *const AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
+                pBlobData: &*params as *const AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
             };
         }
         let handler = Completion::new_handler(event.clone());
         let op = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&pv as *const PROPVARIANT),
+            Some(&*pv as *const PROPVARIANT),
             &handler,
         )?;
         if WaitForSingleObject(event.0, 5_000) != WAIT_OBJECT_0 {
+            // The activation may still read `params` later: keep it alive.
+            let _ = Box::leak(params);
             return Err(::windows::core::Error::from_hresult(
                 ::windows::Win32::Foundation::E_FAIL,
             ));
