@@ -174,9 +174,9 @@ pub async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) ->
     Ok(true)
 }
 
-/// Ends a connection when dropped. Dropping the split halves of a Windows
-/// pipe neither flushes nor closes it (the app would not see EOF), so there
-/// this disconnects the pipe explicitly; elsewhere it does nothing.
+/// Dropping the split halves of a Windows pipe neither flushes nor closes it
+/// (the app would not see EOF), so [`Closer::close`] disconnects it
+/// explicitly there; elsewhere it does nothing.
 struct Closer {
     #[cfg(windows)]
     pipe: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
@@ -200,25 +200,19 @@ impl Closer {
     }
 
     /// Wait up to `budget` for the app to read what was written, then close.
+    /// If this is cancelled, nothing is disconnected (unread data would be
+    /// lost).
     #[cfg_attr(not(windows), allow(unused_variables))]
     async fn close(self, budget: Duration) {
         #[cfg(windows)]
-        if let Some(h) = self.pipe.clone() {
+        if let Some(h) = self.pipe {
             use std::os::windows::io::AsRawHandle;
-            // SAFETY: `h` keeps the handle open for the call.
+            let flushing = h.clone();
+            // SAFETY: `flushing` keeps the handle open for the call.
             let flush = tokio::task::spawn_blocking(move || unsafe {
-                win::FlushFileBuffers(h.as_raw_handle())
+                win::FlushFileBuffers(flushing.as_raw_handle())
             });
             let _ = tokio::time::timeout(budget, flush).await;
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Closer {
-    fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        if let Some(h) = &self.pipe {
             // SAFETY: a valid pipe handle; this also ends a flush still waiting.
             unsafe { win::DisconnectNamedPipe(h.as_raw_handle()) };
         }
