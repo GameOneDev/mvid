@@ -21,7 +21,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 mvid-proto = { path = "../mvid-proto" }
-getrandom = "0.3.4"
+getrandom = "0.4.3"
 interprocess = { version = "2.4.10", features = ["tokio"] }
 thiserror = "2.0.21"
 # No `process`/`signal` features on purpose: they install process-wide signal
