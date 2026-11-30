@@ -304,7 +304,6 @@ fn detect_for(_exe: &Path) -> InstallKind {
 
 /// Install the verified `asset` of `version` (blocking). Nothing is changed
 /// when this fails.
-// `version` is only used by the macOS and Unix installers.
 #[cfg_attr(windows, allow(unused_variables))]
 pub fn stage(kind: &InstallKind, asset: &Path, version: &Version) -> Result<PostExit, String> {
     match kind {
@@ -326,7 +325,6 @@ pub fn stage(kind: &InstallKind, asset: &Path, version: &Version) -> Result<Post
 
 /// Create a new directory `<root>/<prefix><random>` only we can use.
 pub fn create_private_dir(root: &Path, prefix: &str) -> std::io::Result<PathBuf> {
-    // `mut` is only needed for the Unix-only `mode` call below.
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]

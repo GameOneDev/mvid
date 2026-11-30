@@ -1,13 +1,3 @@
-# Windows (MSVC): link the C runtime statically.
-#
-# webrtc-sys downloads libwebrtc as a prebuilt static library that was compiled
-# with /MT (static CRT), while rustc defaults to /MD (dynamic CRT). Linking
-# mvid-app with that mismatch fails with LNK2038 (RuntimeLibrary mismatch) and
-# LNK2005 (std::basic_ostream ... already defined) errors. LiveKit's own
-# repository (livekit/rust-sdks, .cargo/config.toml) sets the same flag.
-#
-# Side effect: mvid-app.exe and mvid_plugin.dll no longer need the Visual C++
-# redistributable installed. Setting the RUSTFLAGS environment variable
-# overrides this file, so include `-C target-feature=+crt-static` there too.
+# The prebuilt libwebrtc uses the static CRT (/MT); match it on Windows.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]

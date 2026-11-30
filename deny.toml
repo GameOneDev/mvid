@@ -37,13 +37,7 @@ yanked = "warn"
 unmaintained = "workspace"
 ignore = [
     # { id = "RUSTSEC-0000-0000", reason = "explain why it does not apply" },
-    { id = "RUSTSEC-2026-0620", reason = """\
-curve25519-dalek 4.1.3 (via crypto_box 0.9.1, which requires ^4; the only newer \
-crypto_box is a 0.10 prerelease). The bug is in the AVX-512 backend, which for \
-4.x exists only on nightly (cfg unstable_avx512 / runtime selection on nightly); \
-we build on stable, so it is never compiled in. mvid-proto only uses crypto_box \
-for X25519 (x-only Montgomery multiplication), which the advisory lists as \
-unaffected. Drop this entry once crypto_box releases on curve25519-dalek >= 5.1.""" },
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only (nightly-only in curve25519-dalek 4.x); we build on stable and only use X25519. Remove once crypto_box moves to curve25519-dalek >= 5.1." },
 ]
 
 [licenses]
