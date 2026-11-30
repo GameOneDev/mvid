@@ -1,0 +1,658 @@
+//! H.264 encoding on the GPU via a Media Foundation hardware encoder MFT
+//! (NVIDIA NVENC, AMD AMF or Intel Quick Sync, whichever Windows lists).
+//!
+//! The bundled libwebrtc has no hardware encoder on Windows. Screen shares
+//! therefore encode here and hand libwebrtc finished access units through a
+//! pre-encoded source (`NativeVideoSource::new_encoded`, pass-through
+//! encoder). Keyframe and bitrate requests from the senders come back through
+//! that source and are applied with [`H264Encoder::request_keyframe`] and
+//! [`H264Encoder::set_bitrate`].
+//!
+//! Hardware MFTs are asynchronous: they announce `METransformNeedInput` and
+//! `METransformHaveOutput` events. [`H264Encoder::encode`] is called once per
+//! captured frame on the capture thread; it feeds the frame when the encoder
+//! asked for input (otherwise the frame is skipped, the GPU is behind) and
+//! collects whatever output is ready, waiting a few milliseconds for the
+//! frame it just fed (low-latency mode delivers one output per input).
+//!
+//! Input is NV12 in system memory (converted from I420 on the CPU), output
+//! Annex-B High profile without B-frames, constant bitrate. Keyframes carry
+//! SPS/PPS (prepended from the output type when the encoder leaves them out).
+
+use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
+
+use ::windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
+    METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+};
+use ::windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use ::windows::Win32::System::Variant::VARIANT;
+use ::windows::core::{GUID, Interface, PWSTR};
+
+/// How long [`H264Encoder::encode`] waits for the frame it just fed.
+const OUTPUT_WAIT: Duration = Duration::from_millis(40);
+/// A keyframe at least this often, so a lost one heals without a request.
+const KEYFRAME_EVERY_S: u32 = 10;
+
+/// One I420 picture (strides in bytes).
+pub struct I420Planes<'a> {
+    pub y: &'a [u8],
+    pub u: &'a [u8],
+    pub v: &'a [u8],
+    pub stride_y: usize,
+    pub stride_u: usize,
+    pub stride_v: usize,
+}
+
+/// One encoded access unit (Annex-B).
+pub struct AccessUnit {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// COM (MTA) and Media Foundation started on this thread; undone on drop.
+struct MfGuard {
+    com: bool,
+    mf: bool,
+}
+
+impl MfGuard {
+    fn new() -> ::windows::core::Result<Self> {
+        // SAFETY: balanced in Drop.
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mut g = Self { com, mf: false };
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+            g.mf = true;
+            Ok(g)
+        }
+    }
+}
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        // SAFETY: matches the successful calls in new().
+        unsafe {
+            if self.mf {
+                let _ = MFShutdown();
+            }
+            if self.com {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// A running hardware H.264 encoder for one picture size.
+pub struct H264Encoder {
+    mft: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec: Option<ICodecAPI>,
+    input_id: u32,
+    output_id: u32,
+    provides_samples: bool,
+    output_size: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    need_input: u32,
+    force_key: bool,
+    sequence_header: Vec<u8>,
+    pub name: String,
+    /// Last field: Media Foundation shuts down after every object above.
+    _mf: MfGuard,
+}
+
+/// Hardware NV12 -> H.264 encoders, best first.
+///
+/// # Safety
+/// COM and Media Foundation are started on this thread.
+unsafe fn hardware_encoders() -> Vec<IMFActivate> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_H264,
+    };
+    let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut n = 0u32;
+    // SAFETY: MFTEnumEx returns a CoTaskMem array of `n` owned references;
+    // each is moved out exactly once, then the array is freed.
+    unsafe {
+        if MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &mut ptr,
+            &mut n,
+        )
+        .is_err()
+            || ptr.is_null()
+        {
+            return Vec::new();
+        }
+        let list = (0..n as usize)
+            .filter_map(|i| std::ptr::read(ptr.add(i)))
+            .collect();
+        CoTaskMemFree(Some(ptr as *const _));
+        list
+    }
+}
+
+fn friendly_name(a: &IMFActivate) -> String {
+    // SAFETY: GetAllocatedString hands us a CoTaskMem string we free.
+    unsafe {
+        let mut s = PWSTR::null();
+        let mut len = 0u32;
+        if a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut s, &mut len)
+            .is_err()
+            || s.is_null()
+        {
+            return "hardware encoder".into();
+        }
+        let name = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as *const _));
+        name
+    }
+}
+
+fn pack(hi: u32, lo: u32) -> u64 {
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+fn set_codec(codec: &ICodecAPI, api: &GUID, value: VARIANT) -> bool {
+    // SAFETY: plain property set; `value` outlives the call.
+    unsafe { codec.SetValue(api, &value).is_ok() }
+}
+
+impl H264Encoder {
+    /// Open the first hardware encoder that accepts `width`x`height` at
+    /// `fps` and `bitrate` bits/s. Must stay on the calling thread.
+    pub fn open(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
+        let mf = MfGuard::new().map_err(|e| format!("Media Foundation: {e}"))?;
+        // SAFETY: COM/MF started above (on this thread).
+        let candidates = unsafe { hardware_encoders() };
+        if candidates.is_empty() {
+            return Err("no hardware H.264 encoder".into());
+        }
+        let mut last_err = String::new();
+        for a in candidates {
+            let name = friendly_name(&a);
+            // SAFETY: documented activation; the object is shut down on drop.
+            match unsafe { Self::configure(&a, width, height, fps, bitrate) } {
+                Ok(parts) => {
+                    tracing::info!(encoder = %name, width, height, fps, kbps = bitrate / 1000, "GPU H.264 encoder");
+                    return Ok(Self::from_parts(
+                        parts, name, width, height, fps, bitrate, mf,
+                    ));
+                }
+                Err(e) => {
+                    tracing::debug!(encoder = %name, error = %e, "encoder rejected");
+                    // SAFETY: release what activation created.
+                    unsafe {
+                        let _ = a.ShutdownObject();
+                    }
+                    last_err = format!("{name}: {e}");
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        p: Parts,
+        name: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        mf: MfGuard,
+    ) -> Self {
+        Self {
+            mft: p.mft,
+            events: p.events,
+            codec: p.codec,
+            input_id: p.input_id,
+            output_id: p.output_id,
+            provides_samples: p.provides_samples,
+            output_size: p.output_size,
+            width,
+            height,
+            fps,
+            bitrate,
+            need_input: 0,
+            force_key: true,
+            sequence_header: p.sequence_header,
+            name,
+            _mf: mf,
+        }
+    }
+
+    /// # Safety
+    /// COM/MF started on this thread.
+    unsafe fn configure(
+        a: &IMFActivate,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> ::windows::core::Result<Parts> {
+        // SAFETY (whole block): documented MFT setup sequence: unlock async,
+        // codec properties, output type before input type, start streaming.
+        unsafe {
+            let mft: IMFTransform = a.ActivateObject()?;
+            let attrs = mft.GetAttributes()?;
+            if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+
+            let (mut ins, mut outs) = ([0u32], [0u32]);
+            let (input_id, output_id) = match mft.GetStreamIDs(&mut ins, &mut outs) {
+                Ok(()) => (ins[0], outs[0]),
+                Err(_) => (0, 0), // E_NOTIMPL: fixed streams numbered from 0
+            };
+
+            let codec: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(c) = &codec {
+                set_codec(
+                    c,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                );
+                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate));
+                set_codec(c, &CODECAPI_AVLowLatencyMode, VARIANT::from(true));
+                set_codec(
+                    c,
+                    &CODECAPI_AVEncMPVDefaultBPictureCount,
+                    VARIANT::from(0u32),
+                );
+                set_codec(
+                    c,
+                    &CODECAPI_AVEncMPVGOPSize,
+                    VARIANT::from(fps.max(1) * KEYFRAME_EVERY_S),
+                );
+            }
+
+            let out: IMFMediaType = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
+            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            mft.SetOutputType(output_id, &out, 0)?;
+
+            let input: IMFMediaType = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            input.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            input.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
+            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            mft.SetInputType(input_id, &input, 0)?;
+
+            let info = mft.GetOutputStreamInfo(output_id)?;
+            let provides_samples = info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32
+                != 0;
+            let output_size = info.cbSize.max(width * height * 3 / 2);
+            let sequence_header = sequence_header(&mft, output_id);
+
+            let events: IMFMediaEventGenerator = mft.cast()?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(Parts {
+                mft,
+                events,
+                codec,
+                input_id,
+                output_id,
+                provides_samples,
+                output_size,
+                sequence_header,
+            })
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Make the next encoded frame a keyframe.
+    pub fn request_keyframe(&mut self) {
+        self.force_key = true;
+    }
+
+    /// Change the target bitrate (bits/s) live.
+    pub fn set_bitrate(&mut self, bps: u32) {
+        let bps = bps.max(100_000);
+        let diff = bps.abs_diff(self.bitrate);
+        if diff * 20 < self.bitrate {
+            return; // under 5 %: not worth a reconfiguration
+        }
+        if let Some(c) = &self.codec
+            && set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bps))
+        {
+            self.bitrate = bps;
+        }
+    }
+
+    /// Encode one frame (same size as the encoder). Returns the access units
+    /// that are ready (usually this frame's). `Err` = the encoder died.
+    pub fn encode(
+        &mut self,
+        frame: &I420Planes<'_>,
+        timestamp_us: i64,
+    ) -> Result<Vec<AccessUnit>, String> {
+        let mut out = Vec::new();
+        self.pump(&mut out).map_err(|e| e.to_string())?;
+        if self.need_input == 0 {
+            // The GPU is still busy with earlier frames: skip this one.
+            return Ok(out);
+        }
+        // SAFETY: MF calls on the encoder's thread.
+        unsafe {
+            let sample = self
+                .nv12_sample(frame, timestamp_us)
+                .map_err(|e| e.to_string())?;
+            if self.force_key
+                && let Some(c) = &self.codec
+            {
+                set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32));
+            }
+            self.mft
+                .ProcessInput(self.input_id, &sample, 0)
+                .map_err(|e| e.to_string())?;
+        }
+        self.force_key = false;
+        self.need_input -= 1;
+        let before = out.len();
+        let deadline = Instant::now() + OUTPUT_WAIT;
+        while out.len() == before && Instant::now() < deadline {
+            self.pump(&mut out).map_err(|e| e.to_string())?;
+            if out.len() == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Handle every queued encoder event without blocking.
+    fn pump(&mut self, out: &mut Vec<AccessUnit>) -> ::windows::core::Result<()> {
+        loop {
+            // SAFETY: event queue of our MFT.
+            let ev = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(e) => e,
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            // SAFETY: plain getter.
+            let ty = unsafe { ev.GetType()? };
+            if ty == METransformNeedInput.0 as u32 {
+                self.need_input += 1;
+            } else if ty == METransformHaveOutput.0 as u32 {
+                self.take_output(out)?;
+            }
+        }
+    }
+
+    fn take_output(&mut self, out: &mut Vec<AccessUnit>) -> ::windows::core::Result<()> {
+        // SAFETY: ProcessOutput with one buffer; the sample and event
+        // collection it returns are taken out of the ManuallyDrop fields and
+        // released exactly once.
+        unsafe {
+            let sample = if self.provides_samples {
+                None
+            } else {
+                let s = MFCreateSample()?;
+                s.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
+                Some(s)
+            };
+            let mut buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.output_id,
+                pSample: ManuallyDrop::new(sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let res = self.mft.ProcessOutput(0, &mut buf, &mut status);
+            let sample = ManuallyDrop::take(&mut buf[0].pSample);
+            drop(ManuallyDrop::take(&mut buf[0].pEvents));
+            match res {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // Take the type the encoder proposes now.
+                    let t = self.mft.GetOutputAvailableType(self.output_id, 0)?;
+                    self.mft.SetOutputType(self.output_id, &t, 0)?;
+                    let h = sequence_header(&self.mft, self.output_id);
+                    if !h.is_empty() {
+                        self.sequence_header = h;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+            let Some(sample) = sample else {
+                return Ok(());
+            };
+            let mut data = sample_bytes(&sample)?;
+            if data.is_empty() {
+                return Ok(());
+            }
+            let keyframe = sample
+                .GetUINT32(&MFSampleExtension_CleanPoint)
+                .map(|v| v != 0)
+                .unwrap_or_else(|_| has_nal(&data, 5));
+            if keyframe && !has_nal(&data, 7) && !self.sequence_header.is_empty() {
+                let mut with = self.sequence_header.clone();
+                with.extend_from_slice(&data);
+                data = with;
+            }
+            out.push(AccessUnit {
+                data,
+                keyframe,
+                width: self.width,
+                height: self.height,
+            });
+            Ok(())
+        }
+    }
+
+    /// An NV12 sample of `f` (Y rows, then interleaved U/V rows).
+    ///
+    /// # Safety
+    /// MF calls on the encoder's thread.
+    unsafe fn nv12_sample(
+        &self,
+        f: &I420Planes<'_>,
+        timestamp_us: i64,
+    ) -> ::windows::core::Result<IMFSample> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let len = w * h + cw * 2 * ch;
+        // SAFETY: the locked buffer is valid for `max` bytes until Unlock.
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(len as u32)?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut max = 0u32;
+            buffer.Lock(&mut ptr, Some(&mut max), None)?;
+            if !ptr.is_null() && max as usize >= len {
+                let dst = std::slice::from_raw_parts_mut(ptr, len);
+                fill_nv12(f, w, h, dst);
+            }
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(len as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(timestamp_us * 10)?;
+            sample.SetSampleDuration(10_000_000 / i64::from(self.fps.max(1)))?;
+            Ok(sample)
+        }
+    }
+}
+
+impl Drop for H264Encoder {
+    fn drop(&mut self) {
+        // SAFETY: end the stream before the MFT is released.
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+    }
+}
+
+struct Parts {
+    mft: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec: Option<ICodecAPI>,
+    input_id: u32,
+    output_id: u32,
+    provides_samples: bool,
+    output_size: u32,
+    sequence_header: Vec<u8>,
+}
+
+/// SPS/PPS (Annex-B) of the current output type, if the encoder sets it.
+fn sequence_header(mft: &IMFTransform, output_id: u32) -> Vec<u8> {
+    // SAFETY: blob read into a buffer of the reported size.
+    unsafe {
+        let Ok(t) = mft.GetOutputCurrentType(output_id) else {
+            return Vec::new();
+        };
+        let Ok(n) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else {
+            return Vec::new();
+        };
+        let mut v = vec![0u8; n as usize];
+        if t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        v
+    }
+}
+
+/// The bytes of a sample, contiguous.
+///
+/// # Safety
+/// `s` is a live sample.
+unsafe fn sample_bytes(s: &IMFSample) -> ::windows::core::Result<Vec<u8>> {
+    // SAFETY: the locked buffer is valid for `cur` bytes until Unlock.
+    unsafe {
+        let b = s.ConvertToContiguousBuffer()?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut cur = 0u32;
+        b.Lock(&mut ptr, None, Some(&mut cur))?;
+        let v = if ptr.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr, cur as usize).to_vec()
+        };
+        b.Unlock()?;
+        Ok(v)
+    }
+}
+
+/// I420 -> NV12 into `dst` (`w*h` luma, then `ceil(w/2)*2 * ceil(h/2)`
+/// interleaved chroma).
+fn fill_nv12(f: &I420Planes<'_>, w: usize, h: usize, dst: &mut [u8]) {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (luma, chroma) = dst.split_at_mut(w * h);
+    for (r, row) in luma.chunks_exact_mut(w).enumerate().take(h) {
+        let o = r * f.stride_y;
+        if let Some(src) = f.y.get(o..o + w) {
+            row.copy_from_slice(src);
+        }
+    }
+    for (r, row) in chroma.chunks_exact_mut(cw * 2).enumerate().take(ch) {
+        let (ou, ov) = (r * f.stride_u, r * f.stride_v);
+        let (Some(u), Some(v)) = (f.u.get(ou..ou + cw), f.v.get(ov..ov + cw)) else {
+            continue;
+        };
+        for (i, px) in row.chunks_exact_mut(2).enumerate() {
+            px[0] = u[i];
+            px[1] = v[i];
+        }
+    }
+}
+
+/// Whether Annex-B `data` contains a NAL unit of `nal_type`.
+fn has_nal(data: &[u8], nal_type: u8) -> bool {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            if data[i + 3] & 0x1f == nal_type {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_interleaves_chroma() {
+        // 4x2 picture, chroma 2x1, padded strides.
+        let y = [1, 2, 3, 4, 0, 5, 6, 7, 8, 0];
+        let u = [10, 11, 0];
+        let v = [20, 21, 0];
+        let f = I420Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            stride_y: 5,
+            stride_u: 3,
+            stride_v: 3,
+        };
+        let mut dst = vec![0u8; 4 * 2 + 4];
+        fill_nv12(&f, 4, 2, &mut dst);
+        assert_eq!(dst, vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 11, 21]);
+    }
+
+    #[test]
+    fn finds_nal_types() {
+        let idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9];
+        assert!(has_nal(&idr, 7));
+        assert!(has_nal(&idr, 8));
+        assert!(has_nal(&idr, 5));
+        let p = [0, 0, 0, 1, 0x41, 1, 2, 3];
+        assert!(!has_nal(&p, 5));
+        assert!(!has_nal(&p, 7));
+    }
+}

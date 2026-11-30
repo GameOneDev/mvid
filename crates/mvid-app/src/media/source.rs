@@ -67,6 +67,16 @@ pub struct FrameOut {
     live: Arc<AtomicBool>,
     on_live: Option<LiveFn>,
     limits: Option<Arc<CaptureLimits>>,
+    /// Encode on the GPU and feed `source` (a pre-encoded source) access
+    /// units instead of raw frames.
+    gpu: Option<GpuEncode>,
+}
+
+/// Settings of [`FrameOut`]'s GPU encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuEncode {
+    /// Starting bitrate (bits/s) until libwebrtc asks for another.
+    pub bitrate_bps: u32,
 }
 
 impl FrameOut {
@@ -87,7 +97,13 @@ impl FrameOut {
             live: Arc::new(AtomicBool::new(false)),
             on_live: None,
             limits: None,
+            gpu: None,
         }
+    }
+
+    /// Whether frames are encoded here (pre-encoded source).
+    pub fn is_pre_encoded(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Apply `limits` to pushed frames (size) and report their rate.
@@ -133,15 +149,116 @@ impl FrameOut {
                 p.on_frame(self.tile, &buffer);
             }
         }
-        // timestamp_us = 0: libwebrtc stamps the frame with the capture time.
-        let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
-        self.source.capture_frame(&frame);
+        if let Some(g) = self.gpu {
+            self.push_encoded(g, &buffer);
+        } else {
+            // timestamp_us = 0: libwebrtc stamps the frame with the capture time.
+            let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+            self.source.capture_frame(&frame);
+        }
         if !self.live.swap(true, Ordering::SeqCst)
             && let Some(f) = &self.on_live
         {
             f();
         }
     }
+
+    /// Encode `buffer` on the GPU (encoder kept per capture thread) and
+    /// hand the access units to the pre-encoded source.
+    #[cfg(target_os = "windows")]
+    fn push_encoded(&self, g: GpuEncode, buffer: &I420Buffer) {
+        use super::hw_encoder_win::{H264Encoder, I420Planes};
+        use livekit::webrtc::video_frame::{
+            EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame,
+        };
+
+        struct State {
+            enc: Option<H264Encoder>,
+            failed: bool,
+            bitrate: u32,
+            epoch: Instant,
+        }
+        thread_local! {
+            static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+        }
+        STATE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let st = cell.get_or_insert_with(|| State {
+                enc: None,
+                failed: false,
+                bitrate: g.bitrate_bps,
+                epoch: Instant::now(),
+            });
+            let (w, h) = (buffer.width(), buffer.height());
+            if let Some(rc) = self.source.take_rate_control_request()
+                && rc.target_bitrate_bps > 0
+            {
+                st.bitrate = rc.target_bitrate_bps.min(u64::from(u32::MAX)) as u32;
+                if let Some(e) = st.enc.as_mut() {
+                    e.set_bitrate(st.bitrate);
+                }
+            }
+            if st.enc.as_ref().is_none_or(|e| e.size() != (w, h)) && !st.failed {
+                // New or resized picture: a fresh encoder (starts with a
+                // keyframe).
+                st.enc = None;
+                let fps = self.limits.as_ref().map_or(30, |l| l.max_fps());
+                match H264Encoder::open(w, h, fps, st.bitrate) {
+                    Ok(e) => st.enc = Some(e),
+                    Err(e) => {
+                        tracing::error!(error = %e, w, h, "GPU encoder failed to open");
+                        st.failed = true;
+                    }
+                }
+            }
+            let Some(enc) = st.enc.as_mut() else { return };
+            if self.source.take_keyframe_request() {
+                enc.request_keyframe();
+            }
+            let (sy, su, sv) = buffer.strides();
+            let (y, u, v) = buffer.data();
+            let planes = I420Planes {
+                y,
+                u,
+                v,
+                stride_y: sy as usize,
+                stride_u: su as usize,
+                stride_v: sv as usize,
+            };
+            let ts = st.epoch.elapsed().as_micros() as i64;
+            match enc.encode(&planes, ts) {
+                Ok(units) => {
+                    for au in units {
+                        let frame = EncodedVideoFrame {
+                            codec: EncodedVideoCodec::H264,
+                            payload: &au.data,
+                            // 0: libwebrtc stamps it with the current time.
+                            timestamp_us: 0,
+                            frame_type: if au.keyframe {
+                                EncodedFrameType::Key
+                            } else {
+                                EncodedFrameType::Delta
+                            },
+                            resolution: VideoResolution {
+                                width: au.width,
+                                height: au.height,
+                            },
+                            frame_metadata: None,
+                        };
+                        self.source.capture_encoded_frame(&frame);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "GPU encoder stopped");
+                    st.enc = None;
+                    st.failed = true;
+                }
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn push_encoded(&self, _g: GpuEncode, _buffer: &I420Buffer) {}
 
     /// Remove the preview tile (source stopped).
     pub fn end_preview(&self) {
@@ -161,6 +278,9 @@ pub struct SourceOptions<'a> {
     /// resolution by default). Fixed for the life of the source.
     pub is_screencast: bool,
     pub limits: Option<Arc<CaptureLimits>>,
+    /// Try to encode on the GPU (Windows hardware H.264); `None` = never.
+    /// Used only if a hardware encoder opens; otherwise libwebrtc encodes.
+    pub gpu_encode: Option<GpuEncode>,
 }
 
 /// Error reporting from a capture thread.
@@ -216,6 +336,7 @@ impl LocalVideo {
                 resolution,
                 is_screencast: kind == StreamKind::Screen,
                 limits: None,
+                gpu_encode: None,
             },
             preview,
             on_live,
@@ -239,8 +360,14 @@ impl LocalVideo {
             resolution,
             is_screencast,
             limits,
+            gpu_encode,
         } = opts;
-        let source = NativeVideoSource::new(resolution, is_screencast);
+        let gpu = gpu_encode.filter(|_| gpu_encoder_works());
+        let source = if gpu.is_some() {
+            NativeVideoSource::new_encoded(resolution)
+        } else {
+            NativeVideoSource::new(resolution, is_screencast)
+        };
         let factory = LkRuntime::instance();
         let track = factory
             .pc_factory()
@@ -252,6 +379,7 @@ impl LocalVideo {
         if let Some(l) = limits {
             out = out.with_limits(l);
         }
+        out.gpu = gpu;
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let out = out.clone();
@@ -260,7 +388,12 @@ impl LocalVideo {
                 .name(format!("mvid-{}-capture", kind.as_str()))
                 .spawn(move || run(out, stop))?
         };
-        tracing::info!(kind = kind.as_str(), label, "local source started");
+        tracing::info!(
+            kind = kind.as_str(),
+            label,
+            gpu_encode = gpu.is_some(),
+            "local source started"
+        );
         Ok(Self {
             kind,
             source,
@@ -291,6 +424,12 @@ impl LocalVideo {
         self.track.clone()
     }
 
+    /// Whether frames are encoded by mvid (H.264 on the GPU): senders must
+    /// use libwebrtc's pass-through encoder and negotiate H.264.
+    pub fn is_pre_encoded(&self) -> bool {
+        self.out.is_pre_encoded()
+    }
+
     /// Whether the source has produced a frame.
     pub fn is_live(&self) -> bool {
         self.out.is_live()
@@ -317,6 +456,38 @@ impl Drop for LocalVideo {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Whether a GPU encoder opens on this machine (checked once: a short test
+/// encoder is opened and closed). `MVID_GPU_ENCODE=0` turns it off.
+fn gpu_encoder_works() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *WORKS.get_or_init(|| {
+            if std::env::var("MVID_GPU_ENCODE").is_ok_and(|v| v == "0") {
+                return false;
+            }
+            // On its own thread: COM/Media Foundation must not touch the
+            // caller's (tokio) thread state.
+            std::thread::spawn(|| {
+                match super::hw_encoder_win::H264Encoder::open(640, 360, 30, 1_000_000) {
+                    Ok(e) => {
+                        tracing::info!(encoder = %e.name, "GPU encoding available");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::info!(error = %e, "no GPU encoder; encoding on the CPU");
+                        false
+                    }
+                }
+            })
+            .join()
+            .unwrap_or(false)
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    false
 }
 
 /// Sleep in small steps until `deadline` or until `stop` is set. Returns

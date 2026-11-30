@@ -957,6 +957,15 @@ impl MvidUi {
                     "Viewers hear what your computer plays, never your Mumble voice chat. \
                      Turning it off stops the audio at once.",
                 );
+                if cfg!(target_os = "windows") {
+                    ui.add_space(2.0);
+                    ui.checkbox(&mut v.gpu_encode, "Encode my screen on the graphics card")
+                        .on_hover_text(
+                            "H.264 on the GPU (NVIDIA, AMD or Intel) instead of the processor: \
+                             higher frame rates with less CPU. Falls back to the processor when \
+                             no hardware encoder is found. Applies from the next share.",
+                        );
+                }
             }
         }
 

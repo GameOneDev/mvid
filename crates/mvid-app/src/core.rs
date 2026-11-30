@@ -27,7 +27,7 @@ use crate::ipc::{Backoff, IpcClient, IpcEvent};
 use crate::media::audio::AudioMeter;
 use crate::media::audio_capture::{AudioStatus, ScreenAudio, ScreenAudioOptions};
 use crate::media::audio_playback::{AudioPlayback, StreamGain};
-use crate::media::source::{CaptureLimits, ErrorFn, LiveFn, LocalVideo, SourceOptions};
+use crate::media::source::{CaptureLimits, ErrorFn, GpuEncode, LiveFn, LocalVideo, SourceOptions};
 use crate::media::test_pattern::TestPattern;
 use crate::media::{FrameSink, FrameStore, Owner, TileKey};
 use crate::p2p::{
@@ -1477,7 +1477,12 @@ impl Core {
 
     /// The effective encoder settings of `kind` as SFU publish options.
     fn publish_params(&self, kind: StreamKind) -> PublishParams {
-        PublishParams::from_settings(&self.cfg.video.effective(kind), &self.encodable)
+        let mut p = PublishParams::from_settings(&self.cfg.video.effective(kind), &self.encodable);
+        p.pre_encoded = self
+            .local
+            .get(&kind)
+            .is_some_and(|l| l.video.is_pre_encoded());
+        p
     }
 
     /// Apply new video settings live and save them: capture caps at once,
@@ -1885,6 +1890,10 @@ impl Core {
         // Text: libwebrtc's screencast mode (sharp, keeps resolution).
         // Motion: a regular video source (smooth). Fixed per source.
         let is_screencast = self.cfg.video.screen_content == ScreenContent::Text;
+        // GPU H.264 (Windows) when on and a hardware encoder opens.
+        let gpu_encode = self.cfg.video.gpu_encode.then(|| GpuEncode {
+            bitrate_bps: params.max_bitrate_bps().min(u64::from(u32::MAX)) as u32,
+        });
         let res = if self.test_pattern {
             let p = TestPattern::new(1280, 720, params.max_fps);
             let (width, height) = capped_size(1280, 720, params.max_height);
@@ -1895,6 +1904,7 @@ impl Core {
                     resolution: VideoResolution { width, height },
                     is_screencast,
                     limits: Some(limits),
+                    gpu_encode,
                 },
                 Some(preview),
                 Some(on_live),
@@ -1904,6 +1914,7 @@ impl Core {
             start_screen_capture(
                 &params,
                 is_screencast,
+                gpu_encode,
                 limits,
                 preview,
                 on_live,
@@ -2089,6 +2100,7 @@ impl Core {
                     resolution: VideoResolution { width, height },
                     is_screencast: false,
                     limits: Some(limits),
+                    gpu_encode: None,
                 },
                 Some(preview),
                 Some(on_live),
@@ -2127,6 +2139,9 @@ impl Core {
         self.p2p
             .backend_mut()
             .set_local_track(kind, Some(l.track()));
+        self.p2p
+            .backend_mut()
+            .set_local_pre_encoded(kind, l.is_pre_encoded());
         self.local.insert(
             kind,
             Local {
@@ -2173,6 +2188,7 @@ impl Core {
             }
         }
         self.p2p.backend_mut().set_local_track(kind, None);
+        self.p2p.backend_mut().set_local_pre_encoded(kind, false);
         if kind == StreamKind::Screen {
             self.stop_screen_audio();
         }
@@ -3335,6 +3351,7 @@ impl Core {
 fn start_screen_capture(
     params: &StreamParams,
     is_screencast: bool,
+    gpu_encode: Option<GpuEncode>,
     limits: Arc<CaptureLimits>,
     preview: Arc<dyn FrameSink>,
     on_live: LiveFn,
@@ -3353,6 +3370,7 @@ fn start_screen_capture(
             resolution: VideoResolution { width, height },
             is_screencast,
             limits: Some(limits),
+            gpu_encode,
         },
         Some(preview),
         Some(on_live),
@@ -3364,6 +3382,7 @@ fn start_screen_capture(
 fn start_screen_capture(
     _params: &StreamParams,
     _is_screencast: bool,
+    _gpu_encode: Option<GpuEncode>,
     _limits: Arc<CaptureLimits>,
     _preview: Arc<dyn FrameSink>,
     _on_live: LiveFn,

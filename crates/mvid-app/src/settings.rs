@@ -314,6 +314,9 @@ pub struct VideoSettings {
     /// except Mumble and mvid; one app/window: only that app). Camera
     /// shares never carry computer audio. Applies from the next share.
     pub share_audio: bool,
+    /// Encode screen shares with the GPU's H.264 encoder where mvid has
+    /// one (Windows: Media Foundation). Applies from the next share.
+    pub gpu_encode: bool,
 }
 
 impl Default for VideoSettings {
@@ -331,6 +334,7 @@ impl Default for VideoSettings {
             show_stats_all: false,
             keep_screen_awake: true,
             share_audio: true,
+            gpu_encode: true,
         }
     }
 }
@@ -365,6 +369,7 @@ struct RawVideoSettings {
     show_stats_all: bool,
     keep_screen_awake: bool,
     share_audio: bool,
+    gpu_encode: bool,
 }
 
 impl Default for RawVideoSettings {
@@ -377,6 +382,7 @@ impl Default for RawVideoSettings {
             show_stats_all: d.show_stats_all,
             keep_screen_awake: d.keep_screen_awake,
             share_audio: d.share_audio,
+            gpu_encode: d.gpu_encode,
         }
     }
 }
@@ -406,6 +412,7 @@ impl From<RawVideoSettings> for VideoSettings {
             show_stats_all: r.show_stats_all,
             keep_screen_awake: r.keep_screen_awake,
             share_audio: r.share_audio,
+            gpu_encode: r.gpu_encode,
         }
     }
 }
@@ -470,7 +477,7 @@ impl VideoSettings {
     }
 
     /// "Reset to defaults": every stream back to Auto. The screen content
-    /// choice and "share computer audio" (simple-view settings), the stats
+    /// choice, "share computer audio" and GPU encoding, the stats
     /// overlay switch and "keep the screen awake" (display preferences) are
     /// kept.
     pub fn reset_quality(&mut self) {
@@ -479,6 +486,7 @@ impl VideoSettings {
             show_stats_all: self.show_stats_all,
             keep_screen_awake: self.keep_screen_awake,
             share_audio: self.share_audio,
+            gpu_encode: self.gpu_encode,
             ..VideoSettings::default()
         };
         // Custom values start from Auto for the kept content.
@@ -764,6 +772,7 @@ mod tests {
             screen_content: ScreenContent::Motion,
             keep_screen_awake: false,
             share_audio: false,
+            gpu_encode: false,
             ..VideoSettings::default()
         };
         v.set_quality(StreamKind::Screen, Quality::Best);
@@ -774,6 +783,7 @@ mod tests {
         assert!(v.show_stats_all);
         assert!(!v.keep_screen_awake);
         assert!(!v.share_audio);
+        assert!(!v.gpu_encode);
         assert_eq!(v.screen_content, ScreenContent::Motion);
         assert_eq!(v.screen.quality, Quality::Auto);
         assert_eq!(v.camera.quality, Quality::Auto);

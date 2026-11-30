@@ -204,6 +204,9 @@ pub struct RtcBackend {
     events: mpsc::UnboundedSender<BackendEvent>,
     sink: Arc<dyn FrameSink>,
     tracks: HashMap<StreamKind, RtcVideoTrack>,
+    /// Local kinds whose track carries mvid's own H.264 (GPU encoding):
+    /// their senders use the pass-through encoder and negotiate H.264.
+    pre_encoded: std::collections::HashSet<StreamKind>,
     /// Computer audio sent with screen shares (added to every new screen
     /// session while set).
     audio_track: Option<RtcAudioTrack>,
@@ -238,6 +241,7 @@ impl RtcBackend {
             events,
             sink,
             tracks: HashMap::new(),
+            pre_encoded: Default::default(),
             audio_track: None,
             playback: None,
             peers: HashMap::new(),
@@ -341,6 +345,16 @@ impl RtcBackend {
             None => {
                 self.tracks.remove(&kind);
             }
+        }
+    }
+
+    /// Whether the local track of `kind` is pre-encoded H.264 (applies to
+    /// new sessions; set together with [`RtcBackend::set_local_track`]).
+    pub fn set_local_pre_encoded(&mut self, kind: StreamKind, yes: bool) {
+        if yes {
+            self.pre_encoded.insert(kind);
+        } else {
+            self.pre_encoded.remove(&kind);
         }
     }
 
@@ -541,6 +555,7 @@ impl PeerBackend for RtcBackend {
         debug_assert_eq!(key.role, Role::Sharer);
         let kind = stream.kind;
         // Our own track and computer audio, or a relay hub's.
+        let pre_encoded = matches!(stream.origin, Owner::Local) && self.pre_encoded.contains(&kind);
         let (track, audio_track, relay_of, fixed) = match stream.origin {
             Owner::Local => {
                 let Some(track) = self.tracks.get(&kind).cloned() else {
@@ -586,7 +601,13 @@ impl PeerBackend for RtcBackend {
         let params = fixed.clone().unwrap_or_else(|| self.send_params(kind));
         // Codec preference: the viewer's answer picks the first one it can
         // decode, so "VP9, else VP8" happens per viewer by itself.
-        let order = order_codecs(&params.codecs, &self.encodable);
+        let order = if pre_encoded {
+            // Our GPU encoder makes H.264 only; libwebrtc forwards it.
+            sender.set_video_encoder_backend(VideoEncoderBackend::PreEncoded);
+            vec![Codec::H264]
+        } else {
+            order_codecs(&params.codecs, &self.encodable)
+        };
         self.set_codec_preferences(&pc, &order);
         if let Err(e) = pc.set_bitrate(bitrate_settings(&params)) {
             tracing::debug!(error = %e, "set_bitrate failed");
