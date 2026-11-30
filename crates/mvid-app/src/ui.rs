@@ -1677,7 +1677,7 @@ fn advanced_stream(
             ui.label("Max frame rate");
             ui.add(
                 egui::DragValue::new(&mut p.max_fps)
-                    .range(1..=60)
+                    .range(1..=crate::settings::MAX_FPS)
                     .speed(0.2)
                     .suffix(" fps"),
             );

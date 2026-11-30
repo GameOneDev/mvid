@@ -13,6 +13,7 @@ use livekit::webrtc::video_source::native::NativeVideoSource;
 use mvid_proto::StreamKind;
 
 use super::{FrameSink, TileKey};
+use crate::settings::MAX_FPS;
 
 /// Live caps on what a source sends: picture height (frames are scaled
 /// down to it) and frame rate (capture loops pace themselves by it). Shared
@@ -28,13 +29,14 @@ impl CaptureLimits {
     pub fn new(max_height: u32, max_fps: u32) -> Arc<Self> {
         Arc::new(Self {
             max_height: AtomicU32::new(max_height),
-            max_fps: AtomicU32::new(max_fps.clamp(1, 60)),
+            max_fps: AtomicU32::new(max_fps.clamp(1, MAX_FPS)),
         })
     }
 
     pub fn set(&self, max_height: u32, max_fps: u32) {
         self.max_height.store(max_height, Ordering::Relaxed);
-        self.max_fps.store(max_fps.clamp(1, 60), Ordering::Relaxed);
+        self.max_fps
+            .store(max_fps.clamp(1, MAX_FPS), Ordering::Relaxed);
     }
 
     pub fn max_height(&self) -> u32 {
@@ -42,7 +44,7 @@ impl CaptureLimits {
     }
 
     pub fn max_fps(&self) -> u32 {
-        self.max_fps.load(Ordering::Relaxed).clamp(1, 60)
+        self.max_fps.load(Ordering::Relaxed).clamp(1, MAX_FPS)
     }
 
     /// Time between captured frames.
@@ -98,7 +100,7 @@ impl FrameOut {
     pub fn interval(&self, default_fps: u32) -> Duration {
         match &self.limits {
             Some(l) => l.interval(),
-            None => Duration::from_secs_f64(1.0 / f64::from(default_fps.clamp(1, 60))),
+            None => Duration::from_secs_f64(1.0 / f64::from(default_fps.clamp(1, MAX_FPS))),
         }
     }
 

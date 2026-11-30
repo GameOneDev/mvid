@@ -246,6 +246,8 @@ pub const MIN_HEIGHT: u32 = 144;
 pub const MAX_HEIGHT: u32 = 2160;
 pub const MIN_KBPS: u32 = 100;
 pub const MAX_KBPS: u32 = 20_000;
+/// Highest frame rate a stream can be set to (high-refresh monitors).
+pub const MAX_FPS: u32 = 360;
 
 impl StreamParams {
     /// Clamp into sane ranges; drop duplicate codecs; never no codec.
@@ -253,7 +255,7 @@ impl StreamParams {
         if self.max_height != 0 {
             self.max_height = self.max_height.clamp(MIN_HEIGHT, MAX_HEIGHT) & !1;
         }
-        self.max_fps = self.max_fps.clamp(1, 60);
+        self.max_fps = self.max_fps.clamp(1, MAX_FPS);
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(MIN_KBPS, MAX_KBPS);
         let mut seen = Vec::new();
         self.codecs.retain(|c| {
@@ -726,7 +728,7 @@ mod tests {
         p.codecs.clear();
         v.set_params(StreamKind::Screen, p);
         let e = v.effective(StreamKind::Screen);
-        assert_eq!(e.max_fps, 60);
+        assert_eq!(e.max_fps, MAX_FPS);
         assert_eq!(e.codecs, vec![Codec::Vp8]);
     }
 

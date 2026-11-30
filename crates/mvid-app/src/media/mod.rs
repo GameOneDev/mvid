@@ -423,9 +423,12 @@ impl FrameSink for FrameStore {
             slot.frame.received += 1;
             slot.frame.source_width = buffer.width();
             slot.frame.source_height = buffer.height();
+            // 25 % slack: with a stream at exactly the cap, arrival jitter
+            // must not make every other frame "too early" (60 fps capped at
+            // 60 would otherwise show 30-20 fps with stutter).
             let throttled = slot
                 .last_convert
-                .is_some_and(|t| now.duration_since(t) < self.min_interval);
+                .is_some_and(|t| now.duration_since(t) < self.min_interval * 3 / 4);
             let job = match wanted {
                 Some((w, h, yuv)) if !throttled && w > 0 && h > 0 => {
                     slot.last_convert = Some(now);
