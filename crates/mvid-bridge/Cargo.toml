@@ -30,20 +30,20 @@ async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 livekit-api = { version = "=0.11.0", default-features = false, features = ["services", "access-token", "webhooks", "rustls-tls-webpki-roots"] }
-rand = "0.9"
+rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
 tokio-util = "0.7"
-toml = "0.9"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
-sha2 = "0.10"
+sha2 = "0.11"
 http-body-util = "0.1"
 tempfile = "3.20"
 tokio = { version = "1.47", features = ["full", "test-util"] }

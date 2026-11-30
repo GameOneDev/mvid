@@ -22,7 +22,7 @@ hex = "0.4.3"
 prost = "0.14.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "logging", "tls12"] }
-sha1 = "0.10.6"
+sha1 = "0.11.0"
 thiserror = "2.0.12"
 tokio = { version = "1.47", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "logging", "tls12"] }

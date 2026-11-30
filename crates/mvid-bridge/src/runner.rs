@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use mvid_mumble::{Client, ClientConfig, ClientEvent, ClientHandle, Identity};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
