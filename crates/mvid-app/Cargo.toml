@@ -83,7 +83,7 @@ nokhwa = { version = "0.10", optional = true, features = ["input-v4l"] }
 livekit = { version = "=0.12.1", features = ["rustls-tls-webpki-roots", "glib-main-loop"] }
 # Screen-share audio: libpulse.so.0 loaded at runtime (PulseAudio and
 # pipewire-pulse), media/audio_capture/linux.rs + media/audio_playback/linux.rs.
-libloading = "0.8.9"
+libloading = "0.9.1"
 
 # "Keep screen awake while watching": org.freedesktop.ScreenSaver / portal
 # Inhibit over D-Bus (keep_awake.rs). Already in the tree via eframe's
