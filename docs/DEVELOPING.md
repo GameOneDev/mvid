@@ -395,12 +395,14 @@ empty string for no link).
 CI (`.github/workflows/ci.yml`) runs rustfmt, shellcheck and config syntax
 checks, clippy and tests of the core crates on macOS, Linux and Windows, the
 whole workspace (app and end-to-end tests) on all three, and cargo-deny.
-`.github/workflows/release.yml` runs on `v*` tags: it builds the plugin for
+`.github/workflows/release.yml` runs on `v*` tags, or manually from the
+Actions tab (check "create release" to have it create the `v<v>` tag on the
+built commit and the draft once every build succeeds): it builds the plugin for
 every platform and packages one `.mumble_plugin`, the macOS app (signed and
 notarized when the secrets exist), the Windows installer and zip, a Linux app
 tarball, Linux bridge binaries (x86_64, aarch64), the cargo-about crate
-license report, optionally the bridge container image for ghcr.io (tag refs
-only), and `SHA256SUMS`, and creates a draft GitHub release. Secrets are
+license report, optionally the bridge container image for ghcr.io (release
+runs only), and `SHA256SUMS`, and creates a draft GitHub release. Secrets are
 passed only to the certificate import, signing and notarization steps, never
 to steps that run cargo. Artifact file names carry the full version
 (`0.2.0-rc.1`); only X.Y.Z-suffix versions are marked as prereleases,

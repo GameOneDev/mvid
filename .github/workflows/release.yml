@@ -4,8 +4,10 @@ name: Release
 # build every artifact and create a *draft* GitHub release with them. Review
 # the draft and publish it by hand.
 #
-# A manual run (workflow_dispatch) builds the same artifacts and uploads them
-# as workflow artifacts only; it creates a release only when started on a tag.
+# A manual run (workflow_dispatch) builds the same artifacts. With
+# `create_release` checked it also creates the tag (default v<version>) on the
+# commit it built and the draft release, once every build has succeeded;
+# otherwise the artifacts are only uploaded to the workflow run.
 #
 # Optional secrets (macOS signing/notarization; without them the plugin and
 # app are ad-hoc signed and not notarized):
@@ -24,15 +26,23 @@ name: Release
 # crates/mvid-proto/src/release.rs.
 #
 # Container image of mvid-bridge (ghcr.io/<owner>/mvid-bridge): built and
-# pushed only on a tag ref, and only when the manual run's
-# `publish_bridge_image` input is true or the repository variable
-# PUBLISH_BRIDGE_IMAGE is "true".
+# pushed only by release runs (tag push, or manual with `create_release`), and
+# only when the manual run's `publish_bridge_image` input is true or the
+# repository variable PUBLISH_BRIDGE_IMAGE is "true".
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      create_release:
+        description: Create the tag and a draft GitHub release once every build succeeds
+        type: boolean
+        default: false
+      tag:
+        description: Release tag, must be v<version in Cargo.toml> (empty = that)
+        type: string
+        default: ""
       publish_bridge_image:
         description: Build and push the mvid-bridge container image to ghcr.io
         type: boolean
@@ -63,18 +73,37 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: v
+        env:
+          CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
           . scripts/lib.sh
           version="$(workspace_version)"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version (expected v$version)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME" release=true
+          elif [ "$CREATE_RELEASE" = true ]; then
+            tag="${TAG_INPUT:-v$version}" release=true
+          else
+            tag="v$version" release=false
+          fi
+          if [ "$release" = true ] && [ "$tag" != "v$version" ]; then
+            echo "::error::tag $tag does not match the workspace version $version (expected v$version)"
             exit 1
           fi
-          echo "version $version"
+          if [ "$release" = true ] && [ "$GITHUB_REF_TYPE" != tag ]; then
+            existing="$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n1 | cut -f1)"
+            if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $tag already exists on another commit ($existing)"
+              exit 1
+            fi
+          fi
+          { echo "version=$version"; echo "tag=$tag"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
+          echo "version $version, tag $tag, release $release"
 
   # ---------------------------------------------------------------------------
   # THIRD_PARTY_LICENSES.html: license texts of every crate in the binaries.
@@ -394,9 +423,9 @@ jobs:
   bridge-image:
     name: bridge container image (ghcr.io)
     needs: version
-    # Tag refs only, so a branch run can never overwrite a release tag.
+    # Release runs only, so a test build can never overwrite a release image.
     if: >-
-      github.ref_type == 'tag' &&
+      needs.version.outputs.release == 'true' &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish_bridge_image) ||
        vars.PUBLISH_BRIDGE_IMAGE == 'true')
     runs-on: ubuntu-24.04
@@ -416,8 +445,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/mvid-bridge
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.tag }}
             type=raw,value=${{ needs.version.outputs.version }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -455,9 +484,23 @@ jobs:
           # The app updater refuses to install an asset without its line here.
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
+      - name: create tag ${{ needs.version.outputs.tag }}
+        if: needs.version.outputs.release == 'true' && github.ref_type != 'tag'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          existing="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n1 | cut -f1)"
+          if [ -z "$existing" ]; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          elif [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $TAG already exists on another commit ($existing)"
+            exit 1
+          fi
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
-        if: github.ref_type == 'tag'
+        if: needs.version.outputs.release == 'true'
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
           draft: true
           # Only X.Y.Z-suffix tags are prereleases: GitHub's /releases/latest (the
           # plugin's compiled-in download link) skips prereleases.
@@ -467,7 +510,7 @@ jobs:
           fail_on_unmatched_files: true
           files: assets/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.ref_type != 'tag'
+        if: needs.version.outputs.release != 'true'
         with:
           name: all-release-assets
           path: assets/
