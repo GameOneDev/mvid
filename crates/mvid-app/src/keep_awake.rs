@@ -854,8 +854,13 @@ mod tests {
         let (tx, rx) = std_mpsc::channel();
         let t = std::thread::spawn(move || run(rx, holder, Duration::from_millis(20)));
         tx.send(Some(Action::Acquire)).unwrap();
-        std::thread::sleep(Duration::from_millis(150));
-        // Two failures, then held: no more retries.
+        // Two failures, then held: no more retries (slow CI runners stretch
+        // the sleeps, so wait for the third attempt instead of a fixed time).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(*calls.lock().unwrap(), vec!["acquire"; 3]);
         tx.send(None).unwrap();
         t.join().unwrap();
