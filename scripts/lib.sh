@@ -83,7 +83,8 @@ confirm() {
 # Print the LICENSE.md of the prebuilt libwebrtc that webrtc-sys linked into
 # mvid-app (third-party notices that must ship with every app binary). Looks
 # at LK_CUSTOM_WEBRTC first, then at webrtc-sys' download location inside the
-# cargo target dir (<target>/[<triple>/]<profile>/build/scratch-*/out/
+# cargo target dir (<target>/[<triple>/]<profile>/build/scratch-*/out/ or,
+# with Cargo's newer build-dir layout, .../build/scratch/*/out/, then
 # livekit_webrtc/livekit/<triple>-<tag>/<triple>/LICENSE.md). Prints nothing
 # and returns 1 when none is found.
 libwebrtc_license_file() {
@@ -94,7 +95,9 @@ libwebrtc_license_file() {
     fi
     tdir="$(cargo_target_dir)"
     for f in "$tdir"/*/build/scratch-*/out/livekit_webrtc/livekit/*/*/LICENSE.md \
-        "$tdir"/*/*/build/scratch-*/out/livekit_webrtc/livekit/*/*/LICENSE.md; do
+        "$tdir"/*/*/build/scratch-*/out/livekit_webrtc/livekit/*/*/LICENSE.md \
+        "$tdir"/*/build/scratch/*/out/livekit_webrtc/livekit/*/*/LICENSE.md \
+        "$tdir"/*/*/build/scratch/*/out/livekit_webrtc/livekit/*/*/LICENSE.md; do
         if [ -f "$f" ]; then
             printf '%s\n' "$f"
             return 0
@@ -152,7 +155,9 @@ find_libwebrtc_dir() {
     tdir="$(cargo_target_dir)"
     for d in "${MVID_WEBRTC_CACHE:-$HOME/.cache/mvid/libwebrtc}/$tag/$1" \
         "$tdir"/*/build/scratch-*/out/livekit_webrtc/livekit/"$1-$tag/$1" \
-        "$tdir"/*/*/build/scratch-*/out/livekit_webrtc/livekit/"$1-$tag/$1"; do
+        "$tdir"/*/*/build/scratch-*/out/livekit_webrtc/livekit/"$1-$tag/$1" \
+        "$tdir"/*/build/scratch/*/out/livekit_webrtc/livekit/"$1-$tag/$1" \
+        "$tdir"/*/*/build/scratch/*/out/livekit_webrtc/livekit/"$1-$tag/$1"; do
         if [ -d "$d/lib" ] && [ -d "$d/include" ] && [ -f "$d/LICENSE.md" ]; then
             printf '%s\n' "$d"
             return 0
