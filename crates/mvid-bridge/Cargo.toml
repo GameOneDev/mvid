@@ -41,7 +41,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
 sha2 = "0.10"
 http-body-util = "0.1"
