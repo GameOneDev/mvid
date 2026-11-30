@@ -197,6 +197,13 @@ fn main() -> ExitCode {
             .with_title("mvid")
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([480.0, 320.0]),
+        // Two queued frames instead of eframe's low-latency one: with only
+        // one, a frame whose GPU work runs late (video uploads and YUV
+        // conversion, large in a fullscreen window) misses vsync and the
+        // window drops to half rate in bursts.
+        wgpu_options: eframe::NativeOptions::default()
+            .wgpu_options
+            .with_surface_config(eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT),
         ..Default::default()
     };
     let shared = handle.shared.clone();

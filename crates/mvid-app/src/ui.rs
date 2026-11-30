@@ -84,6 +84,24 @@ enum TileAction {
     SetGain(TileKey, StreamGain),
 }
 
+/// The size to convert tile video at, given the last one and the cell size
+/// now (device pixels).
+///
+/// The cell size follows the layout, which can shift by a few pixels from
+/// frame to frame (the resizable roster grows to fit its content, bars
+/// change height). Every new size rescales each frame to it and rebuilds the
+/// tile's GPU textures, so a wobbling layout (most visible in a large or
+/// fullscreen window) made the window stutter. Keep the last size until the
+/// cell differs from it by more than ~6 % in either direction, and round to
+/// 16 px.
+fn stable_tile_px(last: [u32; 2], now: [u32; 2]) -> [u32; 2] {
+    let close = |a: u32, b: u32| a > 0 && a.abs_diff(b) * 16 <= a;
+    if close(last[0], now[0]) && close(last[1], now[1]) {
+        return last;
+    }
+    now.map(|v| v.max(16).div_ceil(16) * 16)
+}
+
 /// Whether `tile` carries computer audio: our screen share while it is
 /// shared with audio, a watched screen whose owner announces audio. (A
 /// playing stream alone does not count: P2P keeps a silent track after the
@@ -215,6 +233,9 @@ pub struct MvidUi {
     cmd: mpsc::UnboundedSender<UiCommand>,
     textures: TileTextures,
     enlarged: Option<TileKey>,
+    /// Pixel size video is converted at for the tile cells (see
+    /// [`stable_tile_px`]).
+    tile_px: [u32; 2],
     /// The consent prompt as last shown (to notice new reasons to ask).
     last_prompt: Option<P2pPrompt>,
     settings_open: bool,
@@ -276,6 +297,7 @@ impl MvidUi {
                 gpu,
             },
             enlarged: None,
+            tile_px: [0, 0],
             last_prompt: None,
             settings_open: false,
             video_draft: None,
@@ -662,6 +684,8 @@ impl MvidUi {
         // Only what is drawn gets converted, at about the size it is drawn.
         let ppp = ui.ctx().pixels_per_point();
         let px = [(cell.x * ppp).ceil() as u32, (cell.y * ppp).ceil() as u32];
+        self.tile_px = stable_tile_px(self.tile_px, px);
+        let px = self.tile_px;
         self.shared
             .frames
             .set_visible_tiles(shown.iter().map(|&t| (t, px)).collect());
@@ -2023,6 +2047,20 @@ mod tests {
     use crate::core::BridgeView;
     use mvid_proto::ipc::PeerInfo;
 
+    #[test]
+    fn tile_size_ignores_layout_wobble() {
+        let first = stable_tile_px([0, 0], [1701, 703]);
+        assert_eq!(first, [1712, 704]);
+        // A few pixels of layout change keep the size (no rescale, no new
+        // textures).
+        for now in [[1690, 700], [1720, 710], [1701, 703], [1650, 690]] {
+            assert_eq!(stable_tile_px(first, now), first, "{now:?}");
+        }
+        // A real resize (window, layout, fullscreen) takes the new size.
+        assert_eq!(stable_tile_px(first, [3401, 1403]), [3408, 1408]);
+        assert_eq!(stable_tile_px(first, [1501, 703]), [1504, 704]);
+    }
+
     /// The network fields become one command: blank lines dropped, no
     /// TURN entry without URLs.
     #[test]
@@ -2399,6 +2437,7 @@ mod tests {
             cmd,
             textures: TileTextures::default(),
             enlarged: None,
+            tile_px: [0, 0],
             last_prompt: None,
             settings_open: false,
             video_draft: None,
