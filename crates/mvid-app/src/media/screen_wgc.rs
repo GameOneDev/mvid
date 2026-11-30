@@ -1,0 +1,514 @@
+//! Windows screen capture for advanced-color desktops (HDR, or Windows 11
+//! "Automatic color management" on an SDR monitor).
+//!
+//! With advanced color active, DWM composes the desktop in linear FP16
+//! (scRGB). libwebrtc's capturers ask for 8-bit BGRA, and Windows' conversion
+//! into that comes out far too dark. Here Windows Graphics Capture delivers
+//! `R16G16B16A16Float` frames instead, and every channel is mapped to SDR
+//! sRGB on the CPU through a 64 Ki-entry table: scRGB 1.0 is 80 nits, the
+//! monitor's SDR white (`DISPLAYCONFIG_SDR_WHITE_LEVEL`) becomes 1.0, brighter
+//! HDR content clips, then the sRGB curve. The BGRA result goes through the
+//! same [`bgra_to_i420`] path as libwebrtc frames.
+//!
+//! Only used when [`wanted`] says so (advanced color on the primary
+//! monitor, or `MVID_SCREEN_CAPTURE=wgc`); every other case, and any failure
+//! to open, keeps libwebrtc's capturer. `MVID_SCREEN_CAPTURE=webrtc` forces
+//! libwebrtc.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use ::windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use ::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use ::windows::Graphics::DirectX::DirectXPixelFormat;
+use ::windows::Graphics::SizeInt32;
+use ::windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use ::windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, POINT};
+use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use ::windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use ::windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use ::windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
+    MonitorFromPoint,
+};
+use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use ::windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use ::windows::core::Interface;
+
+use super::bgra_to_i420;
+use super::source::{ErrorFn, FrameOut, sleep_until};
+
+/// scRGB value of SDR white when the display reports no white level.
+const DEFAULT_SDR_WHITE: f32 = 1.0;
+/// Re-send the last frame this often while the screen does not change (WGC
+/// only delivers frames on change; viewers joining later need pictures).
+const REPEAT_IDLE: Duration = Duration::from_millis(500);
+
+/// Advanced-color state of a monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorInfo {
+    /// HDR, or Automatic color management (wide color enforced).
+    pub advanced: bool,
+    /// scRGB value of SDR white (1.0 = 80 nits).
+    pub sdr_white: f32,
+}
+
+/// Whether to capture with this module instead of libwebrtc, and the
+/// monitor's color info.
+pub fn wanted() -> Option<ColorInfo> {
+    let forced = std::env::var("MVID_SCREEN_CAPTURE").unwrap_or_default();
+    let info = primary_color_info();
+    tracing::info!(?info, forced = %forced, "screen color mode");
+    match forced.to_ascii_lowercase().as_str() {
+        "webrtc" => None,
+        "wgc" => Some(info.unwrap_or(ColorInfo {
+            advanced: true,
+            sdr_white: DEFAULT_SDR_WHITE,
+        })),
+        _ => info.filter(|i| i.advanced),
+    }
+}
+
+fn primary_monitor() -> HMONITOR {
+    // SAFETY: plain query.
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// Advanced color and SDR white level of the primary monitor (the one
+/// captured), via the DisplayConfig path whose source is its GDI device.
+fn primary_color_info() -> Option<ColorInfo> {
+    // SAFETY: documented DisplayConfig / monitor queries on correctly sized,
+    // zero-initialised structures with their headers filled in.
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(primary_monitor(), &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let gdi_name = mi.szDevice;
+
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        paths.truncate(np as usize);
+
+        for p in &paths {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: p.sourceInfo.adapterId,
+                    id: p.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src.header) != 0
+                || !same_wide(&src.viewGdiDeviceName, &gdi_name)
+            {
+                continue;
+            }
+            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                    adapterId: p.targetInfo.adapterId,
+                    id: p.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut color.header) != 0 {
+                return None;
+            }
+            // Bits: 0 supported, 1 enabled (HDR), 2 wide color enforced
+            // (Automatic color management), 3 force disabled.
+            let bits = color.Anonymous.value;
+            let advanced = bits & 0b0110 != 0 && bits & 0b1000 == 0;
+
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: p.targetInfo.adapterId,
+                    id: p.targetInfo.id,
+                },
+                SDRWhiteLevel: 0,
+            };
+            // SDRWhiteLevel: 1000 = 80 nits = scRGB 1.0.
+            let sdr_white =
+                if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
+                    white.SDRWhiteLevel as f32 / 1000.0
+                } else {
+                    DEFAULT_SDR_WHITE
+                };
+            return Some(ColorInfo {
+                advanced,
+                sdr_white,
+            });
+        }
+        None
+    }
+}
+
+/// NUL-terminated UTF-16 strings equal.
+fn same_wide(a: &[u16], b: &[u16]) -> bool {
+    let end = |s: &[u16]| s.iter().position(|c| *c == 0).unwrap_or(s.len());
+    a[..end(a)] == b[..end(b)]
+}
+
+/// IEEE half-precision bits to f32.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let man = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * man * (2.0f32).powi(-24),
+        31 => {
+            if man == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + man / 1024.0) * (2.0f32).powi(exp - 15),
+    }
+}
+
+/// Linear [0, 1] to 8-bit sRGB.
+fn srgb_encode(v: f32) -> u8 {
+    let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let e = if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (e * 255.0 + 0.5) as u8
+}
+
+/// Half-float scRGB channel -> 8-bit SDR sRGB, for every half value.
+fn build_lut(sdr_white: f32) -> Vec<u8> {
+    let white = if sdr_white.is_finite() && sdr_white > 0.0 {
+        sdr_white
+    } else {
+        DEFAULT_SDR_WHITE
+    };
+    (0..=u16::MAX)
+        .map(|h| srgb_encode(f16_to_f32(h) / white))
+        .collect()
+}
+
+/// Convert `h` rows of RGBA half-float pixels (`src_pitch` bytes apart) to
+/// tightly packed BGRA8 in `dst`.
+fn convert_rows(src: &[u8], src_pitch: usize, w: usize, h: usize, lut: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(w * h * 4);
+    for row in src.chunks(src_pitch).take(h) {
+        for px in row[..w * 8].chunks_exact(8) {
+            let ch = |i: usize| lut[usize::from(u16::from_le_bytes([px[i], px[i + 1]]))];
+            dst.extend_from_slice(&[ch(4), ch(2), ch(0), 255]);
+        }
+    }
+}
+
+/// An open Windows Graphics Capture session of the primary monitor.
+pub struct HdrCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    rt_device: IDirect3DDevice,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    size: SizeInt32,
+    lut: Vec<u8>,
+    /// Last field: dropped after every COM object above.
+    _com: ComGuard,
+}
+
+/// COM initialised on this thread (MTA); uninitialised on drop.
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn new() -> Self {
+        // SAFETY: balanced by CoUninitialize in Drop when it succeeded.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: matches the successful CoInitializeEx on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+impl HdrCapture {
+    /// Open a capture of the primary monitor. Call [`HdrCapture::run`] on the
+    /// same thread.
+    pub fn open(info: ColorInfo, include_cursor: bool) -> Result<Self, String> {
+        // On error the guard drops after open_inner's COM objects.
+        let com = ComGuard::new();
+        Self::open_inner(info, include_cursor, com).map_err(|e| e.to_string())
+    }
+
+    fn open_inner(
+        info: ColorInfo,
+        include_cursor: bool,
+        com: ComGuard,
+    ) -> ::windows::core::Result<Self> {
+        if !GraphicsCaptureSession::IsSupported()? {
+            return Err(::windows::core::Error::from_hresult(
+                ::windows::Win32::Foundation::E_NOTIMPL,
+            ));
+        }
+        // SAFETY: documented D3D11 / WinRT interop calls.
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device: ID3D11Device = device.ok_or_else(no_object)?;
+            let context: ID3D11DeviceContext = context.ok_or_else(no_object)?;
+            let dxgi: IDXGIDevice = device.cast()?;
+            let rt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+
+            let interop =
+                ::windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = interop.CreateForMonitor(primary_monitor())?;
+            let size = item.Size()?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &rt_device,
+                DirectXPixelFormat::R16G16B16A16Float,
+                2,
+                size,
+            )?;
+            let session = pool.CreateCaptureSession(&item)?;
+            let _ = session.SetIsCursorCaptureEnabled(include_cursor);
+            // Windows 11 only; the yellow border stays on Windows 10.
+            let _ = session.SetIsBorderRequired(false);
+            session.StartCapture()?;
+            tracing::info!(
+                w = size.Width,
+                h = size.Height,
+                sdr_white = info.sdr_white,
+                "screen capture: Windows Graphics Capture, FP16 -> SDR"
+            );
+            Ok(Self {
+                device,
+                context,
+                rt_device,
+                pool,
+                session,
+                size,
+                lut: build_lut(info.sdr_white),
+                _com: com,
+            })
+        }
+    }
+
+    /// Capture loop (same contract as libwebrtc's in `screen.rs`).
+    pub fn run(mut self, fps: u32, out: FrameOut, stop: Arc<AtomicBool>, on_error: ErrorFn) {
+        let mut staging: Option<(ID3D11Texture2D, u32, u32)> = None;
+        let mut bgra: Vec<u8> = Vec::new();
+        let mut last: Option<(u32, u32)> = None;
+        let mut last_push = Instant::now();
+        let mut frames = 0u64;
+        let mut next = Instant::now();
+        loop {
+            if !sleep_until(next, &stop) {
+                break;
+            }
+            next += out.interval(fps);
+            let now = Instant::now();
+            if next < now {
+                next = now;
+            }
+
+            // Newest frame only; older ones are dropped.
+            let mut newest = None;
+            while let Ok(f) = self.pool.TryGetNextFrame() {
+                newest = Some(f);
+            }
+            match newest {
+                Some(frame) => match self.read_frame(&frame, &mut staging, &mut bgra) {
+                    Ok(Some(wh)) => last = Some(wh),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "screen capture frame failed");
+                        on_error(format!("screen capture failed ({e})"));
+                        break;
+                    }
+                },
+                None if last.is_some() && last_push.elapsed() >= REPEAT_IDLE => {}
+                None => continue,
+            }
+            let Some((w, h)) = last else { continue };
+            // I420 needs even dimensions; bgra is tightly packed at width w.
+            let (ew, eh) = (w & !1, h & !1);
+            if ew == 0 || eh == 0 {
+                continue;
+            }
+            if let Some(buf) = bgra_to_i420(&bgra, w * 4, ew, eh) {
+                if frames == 0 {
+                    tracing::info!(w = ew, h = eh, "first screen frame");
+                }
+                frames += 1;
+                last_push = Instant::now();
+                out.push(buf);
+            }
+        }
+        tracing::info!(frames, "screen capture stopped");
+    }
+
+    /// Copy `frame` to the CPU and convert it into `bgra`. `Ok(None)`: the
+    /// monitor size changed (pool recreated; wait for the next frame).
+    fn read_frame(
+        &mut self,
+        frame: &::windows::Graphics::Capture::Direct3D11CaptureFrame,
+        staging: &mut Option<(ID3D11Texture2D, u32, u32)>,
+        bgra: &mut Vec<u8>,
+    ) -> ::windows::core::Result<Option<(u32, u32)>> {
+        let content = frame.ContentSize()?;
+        if content.Width != self.size.Width || content.Height != self.size.Height {
+            self.size = content;
+            *staging = None;
+            self.pool.Recreate(
+                &self.rt_device,
+                DirectXPixelFormat::R16G16B16A16Float,
+                2,
+                content,
+            )?;
+            return Ok(None);
+        }
+        // SAFETY: documented D3D11 calls; the mapped pointer is read only
+        // within RowPitch * height bytes and before Unmap.
+        unsafe {
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let tex: ID3D11Texture2D = access.GetInterface()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            let fresh =
+                !matches!(staging, Some((_, w, h)) if *w == desc.Width && *h == desc.Height);
+            if fresh {
+                let sdesc = D3D11_TEXTURE2D_DESC {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                    ..desc
+                };
+                let mut t = None;
+                self.device.CreateTexture2D(&sdesc, None, Some(&mut t))?;
+                *staging = Some((t.ok_or_else(no_object)?, desc.Width, desc.Height));
+            }
+            let Some((st, _, _)) = staging.as_ref() else {
+                return Ok(None);
+            };
+            self.context.CopyResource(st, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let w = (content.Width.max(0) as u32).min(desc.Width);
+            let h = (content.Height.max(0) as u32).min(desc.Height);
+            let pitch = mapped.RowPitch as usize;
+            if !mapped.pData.is_null() && pitch >= w as usize * 8 && h > 0 {
+                let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize);
+                convert_rows(src, pitch, w as usize, h as usize, &self.lut, bgra);
+            }
+            self.context.Unmap(st, 0);
+            Ok(Some((w, h)))
+        }
+    }
+}
+
+impl Drop for HdrCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+fn no_object() -> ::windows::core::Error {
+    ::windows::core::Error::from_hresult(::windows::Win32::Foundation::E_POINTER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_floats() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+    }
+
+    #[test]
+    fn lut_maps_sdr_white_to_full_and_clips() {
+        let lut = build_lut(1.0);
+        assert_eq!(lut[0x3c00], 255); // 1.0 = SDR white
+        assert_eq!(lut[0x4000], 255); // brighter clips
+        assert_eq!(lut[0x0000], 0);
+        assert_eq!(lut[0xbc00], 0); // negative
+        assert_eq!(lut[0x3800], 188); // linear 0.5 -> sRGB 188
+        let lut = build_lut(2.0); // white raised to 160 nits
+        assert_eq!(lut[0x4000], 255);
+        assert_eq!(lut[0x3c00], 188);
+    }
+
+    #[test]
+    fn rows_to_bgra() {
+        // One pixel R=1.0, G=0.5, B=0, A=1, row pitch padded to 16 bytes.
+        let mut src = Vec::new();
+        for h in [0x3c00u16, 0x3800, 0x0000, 0x3c00] {
+            src.extend_from_slice(&h.to_le_bytes());
+        }
+        src.extend_from_slice(&[0xee; 8]);
+        let mut out = Vec::new();
+        convert_rows(&src, 16, 1, 1, &build_lut(1.0), &mut out);
+        assert_eq!(out, vec![0, 188, 255, 255]);
+    }
+}

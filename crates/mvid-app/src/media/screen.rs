@@ -3,7 +3,8 @@
 //! * macOS: ScreenCaptureKit with the system picker (the user chooses a
 //!   display, window or application in a system sheet; needs Screen Recording
 //!   permission).
-//! * Windows: the primary screen (first source).
+//! * Windows: the primary screen (first source). With HDR or Automatic
+//!   color management on, `screen_wgc` captures instead (see there).
 //! * Linux: X11, or the XDG desktop portal on Wayland (`glib-main-loop`).
 //!
 //! `capture_frame()` is driven by our own timer at `fps`.
@@ -30,6 +31,22 @@ impl ScreenCapture {
     /// Capture loop for [`super::source::LocalVideo::start`]. Calls `on_error`
     /// and returns on a permanent failure.
     pub fn run(self, out: FrameOut, stop: Arc<AtomicBool>, on_error: ErrorFn) {
+        // Windows with HDR or Automatic color management: libwebrtc's 8-bit
+        // capture comes out far too dark; capture FP16 and map it to SDR.
+        #[cfg(target_os = "windows")]
+        if let Some(info) = super::screen_wgc::wanted() {
+            match super::screen_wgc::HdrCapture::open(info, self.include_cursor) {
+                Ok(c) => {
+                    c.run(self.fps, out, stop, on_error);
+                    return;
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "advanced-color screen capture unavailable; using libwebrtc"
+                ),
+            }
+        }
+
         // macOS: `Generic` builds `CreateGenericCapturerSck`, whose system
         // picker offers displays, windows and applications (`Screen` offers
         // displays only). What the user picks is observed separately by
