@@ -22,6 +22,10 @@ use crate::settings::{Codec, GpuCodec, MAX_FPS};
 pub struct CaptureLimits {
     max_height: AtomicU32,
     max_fps: AtomicU32,
+    /// GPU encoding may lower the picture size when short of bitrate (the
+    /// "when short of bandwidth" setting is not "keep resolution"; on the
+    /// CPU path libwebrtc decides this itself).
+    adapt_size: AtomicBool,
 }
 
 impl CaptureLimits {
@@ -30,7 +34,16 @@ impl CaptureLimits {
         Arc::new(Self {
             max_height: AtomicU32::new(max_height),
             max_fps: AtomicU32::new(max_fps.clamp(1, MAX_FPS)),
+            adapt_size: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_adapt_size(&self, yes: bool) {
+        self.adapt_size.store(yes, Ordering::Relaxed);
+    }
+
+    pub fn adapt_size(&self) -> bool {
+        self.adapt_size.load(Ordering::Relaxed)
     }
 
     pub fn set(&self, max_height: u32, max_fps: u32) {
@@ -70,6 +83,52 @@ pub struct FrameOut {
     /// Encode on the GPU and feed `source` (a pre-encoded source) access
     /// units instead of raw frames.
     gpu: Option<GpuEncode>,
+    /// GPU encoding's own resolution adaptation ([`next_scale`]).
+    adapt: Arc<parking_lot::Mutex<SizeAdapt>>,
+}
+
+/// State of GPU encoding's resolution adaptation.
+#[derive(Debug)]
+struct SizeAdapt {
+    /// Fraction of the capped size sent (1.0 = all of it).
+    scale: f32,
+    changed: Instant,
+    /// The capped size before scaling (last [`FrameOut::target_size`]).
+    base: (u32, u32),
+}
+
+impl Default for SizeAdapt {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            changed: Instant::now(),
+            base: (0, 0),
+        }
+    }
+}
+
+/// Smallest fraction of the capped size GPU adaptation goes down to.
+const MIN_SCALE: f32 = 0.25;
+/// Never adapt below this many lines.
+const MIN_ADAPT_HEIGHT: u32 = 360;
+
+/// GPU encoding's resolution step (libwebrtc cannot resize pre-encoded
+/// frames, so mvid does what it does on the CPU path): `bpp` is the target
+/// bitrate per pixel per frame at the current size. Too few bits: 25 %
+/// smaller (at most every 2 s); plenty: back up (at most every 6 s). The
+/// gap between the thresholds is wider than one step, so it settles.
+fn next_scale(scale: f32, bpp: f64, codec: GpuCodec, since_change: Duration) -> f32 {
+    let (low, high) = match codec {
+        GpuCodec::H264 => (0.04, 0.10),
+        GpuCodec::Av1 => (0.025, 0.065),
+    };
+    if bpp < low && scale > MIN_SCALE && since_change >= Duration::from_secs(2) {
+        (scale * 0.75).max(MIN_SCALE)
+    } else if bpp > high && scale < 1.0 && since_change >= Duration::from_secs(6) {
+        (scale / 0.75).min(1.0)
+    } else {
+        scale
+    }
 }
 
 /// Settings of [`FrameOut`]'s GPU encoding.
@@ -101,6 +160,7 @@ impl FrameOut {
             on_live: None,
             limits: None,
             gpu: None,
+            adapt: Default::default(),
         }
     }
 
@@ -136,9 +196,10 @@ impl FrameOut {
 
     /// Push one I420 frame to the encoder (and maybe the preview).
     pub fn push(&self, mut buffer: I420Buffer) {
-        if let Some(l) = &self.limits {
+        if self.limits.is_some() {
             let (w, h) = (buffer.width(), buffer.height());
-            let (nw, nh) = crate::settings::capped_size(w, h, l.max_height());
+            // Height cap, and GPU encoding's own adaptation.
+            let (nw, nh) = self.target_size(w, h);
             if (nw, nh) != (w, h) && nw > 0 && nh > 0 {
                 buffer = buffer.scale(nw as i32, nh as i32);
             }
@@ -181,6 +242,16 @@ impl FrameOut {
             Some(l) => crate::settings::capped_size(w, h, l.max_height()),
             None => (w, h),
         };
+        let mut a = self.adapt.lock();
+        a.base = (nw, nh);
+        let (nw, nh) = if self.gpu.is_some() && self.limits.as_ref().is_some_and(|l| l.adapt_size())
+        {
+            let min_scale = (MIN_ADAPT_HEIGHT as f32 / nh.max(1) as f32).min(1.0);
+            let s = a.scale.max(min_scale);
+            ((nw as f32 * s) as u32, (nh as f32 * s) as u32)
+        } else {
+            (nw, nh)
+        };
         ((nw & !1).max(2), (nh & !1).max(2))
     }
 
@@ -195,11 +266,36 @@ impl FrameOut {
     }
 
     /// The bitrate libwebrtc wants now (bits/s), if it changed.
+    /// Also steps GPU encoding's resolution adaptation ([`next_scale`]).
     pub fn take_target_bitrate(&self) -> Option<u32> {
-        self.source
+        let bps = self
+            .source
             .take_rate_control_request()
             .filter(|r| r.target_bitrate_bps > 0)
-            .map(|r| r.target_bitrate_bps.min(u64::from(u32::MAX)) as u32)
+            .map(|r| r.target_bitrate_bps.min(u64::from(u32::MAX)) as u32)?;
+        if let (Some(g), Some(l)) = (self.gpu, &self.limits)
+            && l.adapt_size()
+        {
+            let mut a = self.adapt.lock();
+            let (bw, bh) = a.base;
+            if bw > 0 && bh > 0 {
+                let pixels = f64::from(bw) * f64::from(bh) * f64::from(a.scale).powi(2);
+                let bpp = f64::from(bps) / (pixels * f64::from(l.max_fps()));
+                let next = next_scale(a.scale, bpp, g.codec, a.changed.elapsed());
+                if next != a.scale {
+                    tracing::info!(
+                        from = a.scale,
+                        to = next,
+                        kbps = bps / 1000,
+                        bpp = format!("{bpp:.3}"),
+                        "GPU encoding: picture size adapted to the bitrate"
+                    );
+                    a.scale = next;
+                    a.changed = Instant::now();
+                }
+            }
+        }
+        Some(bps)
     }
 
     /// The codec GPU encoding uses (`None`: libwebrtc encodes).
@@ -209,7 +305,18 @@ impl FrameOut {
 
     /// Send one encoded access unit (H.264 Annex-B or AV1 OBUs, the GPU
     /// codec) to the pre-encoded source.
-    pub fn send_access_unit(&self, data: &[u8], keyframe: bool, width: u32, height: u32) {
+    ///
+    /// `timestamp_us`: the frame's capture time on any steady µs clock
+    /// (libwebrtc aligns it to its own), so viewers play frames at the pace
+    /// they were captured even when the encoder hands them out unevenly.
+    pub fn send_access_unit(
+        &self,
+        data: &[u8],
+        keyframe: bool,
+        width: u32,
+        height: u32,
+        timestamp_us: i64,
+    ) {
         use livekit::webrtc::video_frame::{
             EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame,
         };
@@ -219,8 +326,8 @@ impl FrameOut {
                 _ => EncodedVideoCodec::H264,
             },
             payload: data,
-            // 0: libwebrtc stamps it with the current time.
-            timestamp_us: 0,
+            // 0 would mean "now" (the time it left the encoder).
+            timestamp_us: timestamp_us.max(1),
             frame_type: if keyframe {
                 EncodedFrameType::Key
             } else {
@@ -311,10 +418,8 @@ impl FrameOut {
                 epoch: Instant::now(),
             });
             let (w, h) = (buffer.width(), buffer.height());
-            if let Some(rc) = self.source.take_rate_control_request()
-                && rc.target_bitrate_bps > 0
-            {
-                st.bitrate = rc.target_bitrate_bps.min(u64::from(u32::MAX)) as u32;
+            if let Some(bps) = self.take_target_bitrate() {
+                st.bitrate = bps;
                 if let Some(e) = st.enc.as_mut() {
                     e.set_bitrate(st.bitrate);
                 }
@@ -350,7 +455,13 @@ impl FrameOut {
             match enc.encode(&planes, ts) {
                 Ok(units) => {
                     for au in units {
-                        self.send_access_unit(&au.data, au.keyframe, au.width, au.height);
+                        self.send_access_unit(
+                            &au.data,
+                            au.keyframe,
+                            au.width,
+                            au.height,
+                            au.timestamp_us,
+                        );
                     }
                 }
                 Err(e) => {
@@ -641,6 +752,33 @@ pub fn sleep_until(deadline: Instant, stop: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_size_adaptation_steps_with_hysteresis() {
+        let long = Duration::from_secs(10);
+        // Starved: 25 % smaller, not below the floor.
+        assert_eq!(next_scale(1.0, 0.01, GpuCodec::H264, long), 0.75);
+        assert_eq!(next_scale(0.3, 0.01, GpuCodec::H264, long), MIN_SCALE);
+        // Too soon after a change: wait.
+        assert_eq!(
+            next_scale(1.0, 0.01, GpuCodec::H264, Duration::from_secs(1)),
+            1.0
+        );
+        assert_eq!(
+            next_scale(0.75, 0.5, GpuCodec::H264, Duration::from_secs(3)),
+            0.75
+        );
+        // Plenty: back up, never above full size.
+        assert_eq!(next_scale(0.75, 0.5, GpuCodec::H264, long), 1.0);
+        assert_eq!(next_scale(1.0, 0.5, GpuCodec::H264, long), 1.0);
+        // In between: stay (AV1 needs fewer bits).
+        assert_eq!(next_scale(0.75, 0.06, GpuCodec::H264, long), 0.75);
+        assert_eq!(next_scale(0.75, 0.03, GpuCodec::Av1, long), 0.75);
+        // One step down raises bpp by 1/0.75^2 = 1.78: just under the low
+        // threshold ends up below the high one (no ping-pong).
+        let after = 0.0399 / (0.75f64 * 0.75);
+        assert!(after < 0.10);
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]

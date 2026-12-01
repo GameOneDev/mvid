@@ -105,6 +105,9 @@ pub struct AccessUnit {
     pub keyframe: bool,
     pub width: u32,
     pub height: u32,
+    /// Capture time of the frame it encodes (µs, the caller's clock: the
+    /// timestamp given to `encode`/`encode_texture`).
+    pub timestamp_us: i64,
 }
 
 /// COM (MTA) and Media Foundation started on this thread; undone on drop.
@@ -712,7 +715,10 @@ impl HwEncoder {
                 self.report.encoded += 1;
                 self.report.latency += t.elapsed();
             }
+            // The input's sample time (100 ns units) comes out with it.
+            let timestamp_us = sample.GetSampleTime().map_or(0, |t| t / 10);
             out.push(AccessUnit {
+                timestamp_us,
                 data,
                 keyframe,
                 width: self.width,

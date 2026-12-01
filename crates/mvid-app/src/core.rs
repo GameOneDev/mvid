@@ -1525,6 +1525,7 @@ impl Core {
             );
             if let Some(l) = self.limits.get(&kind) {
                 l.set(b.max_height, b.max_fps);
+                l.set_adapt_size(b.degradation != crate::settings::Degradation::KeepResolution);
             }
             self.p2p.backend_mut().set_send_params(kind, b.clone());
             if size_change_needs_restart(&a, &b) && self.is_live(kind) && self.sfu.is_some() {
@@ -2161,6 +2162,7 @@ impl Core {
     fn limit(&self, kind: StreamKind, params: &StreamParams) -> Arc<CaptureLimits> {
         let l = self.limits[&kind].clone();
         l.set(params.max_height, params.max_fps);
+        l.set_adapt_size(params.degradation != crate::settings::Degradation::KeepResolution);
         l
     }
 

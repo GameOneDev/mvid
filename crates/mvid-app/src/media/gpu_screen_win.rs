@@ -713,7 +713,13 @@ pub fn run(
             match st.encoder.poll() {
                 Ok(units) => {
                     for au in units {
-                        out.send_access_unit(&au.data, au.keyframe, au.width, au.height);
+                        out.send_access_unit(
+                            &au.data,
+                            au.keyframe,
+                            au.width,
+                            au.height,
+                            au.timestamp_us,
+                        );
                     }
                 }
                 Err(e) => {
@@ -780,7 +786,13 @@ pub fn run(
         match st.encoder.encode_texture(&st.ring[used].0, ts) {
             Ok(units) => {
                 for au in units {
-                    out.send_access_unit(&au.data, au.keyframe, au.width, au.height);
+                    out.send_access_unit(
+                        &au.data,
+                        au.keyframe,
+                        au.width,
+                        au.height,
+                        au.timestamp_us,
+                    );
                 }
             }
             Err(e) => {
