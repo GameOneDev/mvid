@@ -249,7 +249,7 @@ fn convert_rows(src: &[u8], src_pitch: usize, w: usize, h: usize, lut: &[u8], ds
     dst.clear();
     dst.reserve(w * h * 4);
     for row in src.chunks(src_pitch).take(h) {
-        for px in row[..w * 8].chunks_exact(8) {
+        for px in row[..w * 8].as_chunks::<8>().0 {
             let ch = |i: usize| lut[usize::from(u16::from_le_bytes([px[i], px[i + 1]]))];
             dst.extend_from_slice(&[ch(4), ch(2), ch(0), 255]);
         }

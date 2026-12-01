@@ -690,7 +690,7 @@ fn fill_nv12(f: &I420Planes<'_>, w: usize, h: usize, dst: &mut [u8]) {
         let (Some(u), Some(v)) = (f.u.get(ou..ou + cw), f.v.get(ov..ov + cw)) else {
             continue;
         };
-        for (i, px) in row.chunks_exact_mut(2).enumerate() {
+        for (i, px) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             px[0] = u[i];
             px[1] = v[i];
         }

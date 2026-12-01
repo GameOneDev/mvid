@@ -259,7 +259,7 @@ impl FrameOut {
             let Some(src) = uv.get(r * uv_stride..r * uv_stride + cw * 2) else {
                 break;
             };
-            for (i, px) in src.chunks_exact(2).enumerate() {
+            for (i, px) in src.as_chunks::<2>().0.iter().enumerate() {
                 if let Some(d) = du.get_mut(r * su + i) {
                     *d = px[0];
                 }
