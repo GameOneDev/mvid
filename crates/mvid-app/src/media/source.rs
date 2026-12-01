@@ -475,7 +475,14 @@ impl LocalVideo {
                 .map(|codec| GpuEncode { codec, ..g })
         });
         let source = if gpu.is_some() {
-            NativeVideoSource::new_encoded(resolution)
+            // Screen content: WebRTC then keeps probing the bandwidth while
+            // the picture is static (otherwise the estimate stays at what a
+            // still screen needs and busy moments come out blurry).
+            if kind == StreamKind::Screen {
+                NativeVideoSource::new_encoded_screencast(resolution)
+            } else {
+                NativeVideoSource::new_encoded(resolution)
+            }
         } else {
             NativeVideoSource::new(resolution, is_screencast)
         };

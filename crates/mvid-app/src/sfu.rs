@@ -157,6 +157,11 @@ pub enum SfuCommand {
         tile: TileKey,
         reply: mpsc::UnboundedSender<StatsReport>,
     },
+    /// Extra receive buffering of watched streams (seconds; `None`: WebRTC's
+    /// adaptive minimum), for running and future subscriptions.
+    SetReceiveBuffer {
+        seconds: Option<f64>,
+    },
     Leave,
 }
 
@@ -391,6 +396,8 @@ struct Session<'a> {
     /// their video (subscribe on watch).
     audio_pubs: HashMap<StreamKey, RemoteTrackPublication>,
     audio_remotes: HashMap<TrackSid, RemoteAudio>,
+    /// Extra receive buffering ([`SfuCommand::SetReceiveBuffer`]).
+    recv_buffer: Option<f64>,
 }
 
 impl Session<'_> {
@@ -646,6 +653,15 @@ impl Session<'_> {
                 self.end_audio((session, kind));
             }
             SfuCommand::Stats { tile, reply } => self.stats(tile, reply),
+            SfuCommand::SetReceiveBuffer { seconds } => {
+                self.recv_buffer = seconds;
+                for r in self.remotes.values() {
+                    r.track.set_jitter_buffer_minimum_delay(seconds);
+                }
+                for a in self.audio_remotes.values() {
+                    a.track.set_jitter_buffer_minimum_delay(seconds);
+                }
+            }
             SfuCommand::Leave => {}
         }
     }
@@ -810,6 +826,7 @@ impl Session<'_> {
                 publication,
                 participant,
             } => {
+                track.set_jitter_buffer_minimum_delay(self.recv_buffer);
                 let video = match track {
                     RemoteTrack::Video(v) => v,
                     RemoteTrack::Audio(audio) => {
@@ -956,6 +973,7 @@ async fn run(
         playback,
         audio_pubs: HashMap::new(),
         audio_remotes: HashMap::new(),
+        recv_buffer: None,
     };
 
     // Net effect of what was queued while connecting (a Publish followed by
@@ -995,6 +1013,7 @@ async fn run(
             SfuCommand::Unsubscribe { session, kind } => {
                 s.subs.want((session, kind), false);
             }
+            SfuCommand::SetReceiveBuffer { seconds } => s.recv_buffer = seconds,
             SfuCommand::Stats { .. } | SfuCommand::Leave => {}
         }
     }

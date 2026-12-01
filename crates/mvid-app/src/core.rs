@@ -787,6 +787,9 @@ impl Core {
             sink,
         );
         backend.set_audio_playback(shared.audio.clone());
+        backend.set_receive_buffer(crate::settings::watch_buffer_seconds(
+            opts.config.video.watch_buffer_ms,
+        ));
         let mut limits = HashMap::new();
         for kind in [StreamKind::Screen, StreamKind::Camera] {
             let p = opts.config.video.effective(kind);
@@ -1545,6 +1548,17 @@ impl Core {
         }
         if old.share_audio != self.cfg.video.share_audio {
             self.share_audio_changed();
+        }
+        if old.watch_buffer_ms != self.cfg.video.watch_buffer_ms {
+            let seconds = crate::settings::watch_buffer_seconds(self.cfg.video.watch_buffer_ms);
+            tracing::info!(
+                ms = self.cfg.video.watch_buffer_ms,
+                "receive buffering changed"
+            );
+            self.p2p.backend_mut().set_receive_buffer(seconds);
+            if let Some(s) = &self.sfu {
+                s.send(SfuCommand::SetReceiveBuffer { seconds });
+            }
         }
         if old.screen_content != self.cfg.video.screen_content
             && self.local.contains_key(&StreamKind::Screen)
@@ -3197,6 +3211,9 @@ impl Core {
                 kind,
             });
         }
+        session.send(SfuCommand::SetReceiveBuffer {
+            seconds: crate::settings::watch_buffer_seconds(self.cfg.video.watch_buffer_ms),
+        });
         self.republish.clear();
         self.republish_at = None;
         self.sfu = Some(session);
@@ -4054,6 +4071,8 @@ mod tests {
                     format!("unsubscribe {session} {}", kind.as_str())
                 }
                 SfuCommand::Stats { tile, .. } => format!("stats {tile:?}"),
+                // Sent with every new session; not what these tests check.
+                SfuCommand::SetReceiveBuffer { .. } => continue,
                 SfuCommand::Leave => "leave".into(),
             });
         }

@@ -190,6 +190,10 @@ right-click menu of a video). Changes apply at once and are saved.
   `MVID_GPU_ENCODE=0` in mvid's environment turns it off;
   `MVID_SCREEN_CAPTURE=webrtc` forces the older screen capture.
 - **Which camera** to use (by name; **↻** looks again after plugging one in).
+- **Extra buffering** (while watching; off by default): holds received
+  video and sound 100 ms to 1 s longer before showing it, so short network
+  hiccups do not show as stutter, at the cost of that much more delay.
+  Applies at once, to direct and video-bridge streams.
 - **Keep screen awake while watching** (on by default): while somebody
   else's video is on screen, the display does not dim, sleep, start the
   screensaver or lock for inactivity, like in other video players. Your own
@@ -445,7 +449,8 @@ Useful keys:
   records that the "Help others watch this stream?" question was answered.
 - `[video]`: what the settings window edits (`screen_content`,
   `show_stats_all`, `keep_screen_awake` (default `true`), `share_audio`
-  (default `true`), `gpu_encode` (default `true`, Windows), and per stream `[video.screen]` / `[video.camera]` with
+  (default `true`), `gpu_encode` (default `true`, Windows), `watch_buffer_ms` (default `0` =
+  off, up to `2000`), and per stream `[video.screen]` / `[video.camera]` with
   `quality = "auto" | "data_saver" | "balanced" | "best" | "custom"` and the
   `custom` values `max_height` (0 = as captured), `max_fps`,
   `max_bitrate_kbps`, `codecs`, `degradation`, `simulcast`). Older files with

@@ -1147,6 +1147,28 @@ impl MvidUi {
 
         ui.add_space(6.0);
         ui.strong("While watching");
+        ui.horizontal(|ui| {
+            ui.label("Extra buffering");
+            let name = |ms: u32| {
+                if ms == 0 {
+                    "Off (lowest delay)".to_string()
+                } else {
+                    format!("{ms} ms")
+                }
+            };
+            egui::ComboBox::from_id_salt("watch-buffer")
+                .selected_text(name(v.watch_buffer_ms))
+                .show_ui(ui, |ui| {
+                    for ms in crate::settings::WATCH_BUFFERS_MS {
+                        ui.selectable_value(&mut v.watch_buffer_ms, ms, name(ms));
+                    }
+                });
+        });
+        hint(
+            ui,
+            "Holds received video and sound this much longer before showing it, so short \
+             network hiccups do not show as stutter. Adds that much delay; applies at once.",
+        );
         ui.checkbox(&mut v.keep_screen_awake, "Keep screen awake while watching");
         hint(
             ui,

@@ -251,6 +251,8 @@ pub struct RtcBackend {
     /// Local kinds whose track carries mvid's own encoding (GPU), with its
     /// codec: their senders use the pass-through encoder and negotiate it.
     pre_encoded: HashMap<StreamKind, Codec>,
+    /// Extra receive buffering ([`RtcBackend::set_receive_buffer`]).
+    recv_buffer: Option<f64>,
     /// Computer audio sent with screen shares (added to every new screen
     /// session while set).
     audio_track: Option<RtcAudioTrack>,
@@ -287,6 +289,7 @@ impl RtcBackend {
             sink,
             tracks: HashMap::new(),
             pre_encoded: Default::default(),
+            recv_buffer: None,
             audio_track: None,
             playback: None,
             peers: HashMap::new(),
@@ -324,7 +327,13 @@ impl RtcBackend {
             {
                 tracing::debug!(?key, error = %e, "live encoder change failed");
             }
-            if let Err(e) = peer.pc.set_bitrate(bitrate_settings(&params)) {
+            // No start value: that would reset the running bandwidth
+            // estimate to it.
+            let live = BitrateSettings {
+                start_bitrate_bps: None,
+                ..bitrate_settings(&params)
+            };
+            if let Err(e) = peer.pc.set_bitrate(live) {
                 tracing::debug!(?key, error = %e, "set_bitrate failed");
             }
         }
@@ -403,6 +412,20 @@ impl RtcBackend {
             }
             None => {
                 self.pre_encoded.remove(&kind);
+            }
+        }
+    }
+
+    /// Extra receive buffering of watched streams (seconds; `None`: WebRTC's
+    /// adaptive minimum): running viewer connections now, new ones when they
+    /// start.
+    pub fn set_receive_buffer(&mut self, seconds: Option<f64>) {
+        self.recv_buffer = seconds;
+        for (key, peer) in &self.peers {
+            if key.role == Role::Viewer {
+                for r in peer.pc.receivers() {
+                    r.set_jitter_buffer_minimum_delay(seconds);
+                }
             }
         }
     }
@@ -741,34 +764,39 @@ impl PeerBackend for RtcBackend {
             let readers = readers.clone();
             let playback = self.playback.clone();
             let audio_id = audio_id.clone();
-            pc.on_track(Some(Box::new(move |ev: TrackEvent| match ev.track {
-                MediaStreamTrack::Video(track) => {
-                    tracing::info!(?key, "remote video track");
-                    let t = handle.spawn(read_track_tapped(
-                        track,
-                        tile,
-                        sink.clone(),
-                        Some(tap.clone()),
-                    ));
-                    readers.lock().push(t);
-                }
-                MediaStreamTrack::Audio(track) => {
-                    if kind != StreamKind::Screen {
-                        return;
+            let recv_buffer = self.recv_buffer;
+            pc.on_track(Some(Box::new(move |ev: TrackEvent| {
+                // Extra receive buffering (smoother, more delay).
+                ev.receiver.set_jitter_buffer_minimum_delay(recv_buffer);
+                match ev.track {
+                    MediaStreamTrack::Video(track) => {
+                        tracing::info!(?key, "remote video track");
+                        let t = handle.spawn(read_track_tapped(
+                            track,
+                            tile,
+                            sink.clone(),
+                            Some(tap.clone()),
+                        ));
+                        readers.lock().push(t);
                     }
-                    tracing::info!(?key, "remote screen audio track");
-                    // Relayed on (if we relay this stream).
-                    tap.set_audio_track(track.clone(), &handle);
-                    let Some(p) = &playback else { return };
-                    let mut slot = audio_id.lock();
-                    if slot.closed {
-                        return;
-                    }
-                    // `add` spawns the reader on the runtime.
-                    let _guard = handle.enter();
-                    let id = p.add(tile, track);
-                    if let Some(old) = slot.id.replace(id) {
-                        p.remove_if(tile, old);
+                    MediaStreamTrack::Audio(track) => {
+                        if kind != StreamKind::Screen {
+                            return;
+                        }
+                        tracing::info!(?key, "remote screen audio track");
+                        // Relayed on (if we relay this stream).
+                        tap.set_audio_track(track.clone(), &handle);
+                        let Some(p) = &playback else { return };
+                        let mut slot = audio_id.lock();
+                        if slot.closed {
+                            return;
+                        }
+                        // `add` spawns the reader on the runtime.
+                        let _guard = handle.enter();
+                        let id = p.add(tile, track);
+                        if let Some(old) = slot.id.replace(id) {
+                            p.remove_if(tile, old);
+                        }
                     }
                 }
             })));

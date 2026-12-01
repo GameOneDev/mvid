@@ -19,3 +19,8 @@ upstream gained an equivalent option.
   within a millisecond could reach the SFU reordered and leave the track
   unsubscribed (screen audio never arrived in the app when watching right
   after joining a room that already had the screen published).
+* `RemoteTrack` / `RemoteVideoTrack` / `RemoteAudioTrack`
+  `::set_jitter_buffer_minimum_delay(Option<f64>)`: extra receive buffering
+  of a subscribed track (via the patched libwebrtc `RtpReceiver`, see
+  `vendor/libwebrtc-0.4.2/MVID-PATCH.md`), for mvid's "extra buffering while
+  watching" setting.

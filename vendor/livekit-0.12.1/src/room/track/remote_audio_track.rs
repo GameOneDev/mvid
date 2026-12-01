@@ -98,6 +98,11 @@ impl RemoteAudioTrack {
         super::remote_track::get_stats(&self.inner).await
     }
 
+    /// mvid patch: see [`super::RemoteTrack::set_jitter_buffer_minimum_delay`].
+    pub fn set_jitter_buffer_minimum_delay(&self, delay_seconds: Option<f64>) {
+        super::remote_track::set_jitter_buffer_minimum_delay(&self.inner, delay_seconds)
+    }
+
     pub(crate) fn on_muted(&self, f: impl Fn(Track) + Send + 'static) {
         self.inner.events.lock().muted.replace(Box::new(f));
     }

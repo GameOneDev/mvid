@@ -291,6 +291,17 @@ pub const MIN_HEIGHT: u32 = 144;
 pub const MAX_HEIGHT: u32 = 2160;
 pub const MIN_KBPS: u32 = 100;
 pub const MAX_KBPS: u32 = 20_000;
+/// Choices of [`VideoSettings::watch_buffer_ms`].
+pub const WATCH_BUFFERS_MS: [u32; 5] = [0, 100, 250, 500, 1000];
+/// Upper bound of [`VideoSettings::watch_buffer_ms`] (WebRTC allows 4 s).
+pub const MAX_WATCH_BUFFER_MS: u32 = 2000;
+
+/// [`VideoSettings::watch_buffer_ms`] as WebRTC's minimum jitter-buffer
+/// delay (`None`: its own adaptive minimum).
+pub fn watch_buffer_seconds(ms: u32) -> Option<f64> {
+    (ms > 0).then(|| f64::from(ms.min(MAX_WATCH_BUFFER_MS)) / 1000.0)
+}
+
 /// Highest frame rate a stream can be set to (high-refresh monitors).
 pub const MAX_FPS: u32 = 360;
 
@@ -363,6 +374,10 @@ pub struct VideoSettings {
     /// (Windows: Media Foundation; codec: [`gpu_codec`] of the screen's
     /// codec list). Applies from the next share.
     pub gpu_encode: bool,
+    /// Extra receive buffering while watching, in ms (0: WebRTC's adaptive
+    /// minimum, the lowest delay). Smooths network hiccups at the cost of
+    /// that much more delay; applies at once.
+    pub watch_buffer_ms: u32,
 }
 
 impl Default for VideoSettings {
@@ -381,6 +396,7 @@ impl Default for VideoSettings {
             keep_screen_awake: true,
             share_audio: true,
             gpu_encode: true,
+            watch_buffer_ms: 0,
         }
     }
 }
@@ -416,6 +432,7 @@ struct RawVideoSettings {
     keep_screen_awake: bool,
     share_audio: bool,
     gpu_encode: bool,
+    watch_buffer_ms: u32,
 }
 
 impl Default for RawVideoSettings {
@@ -429,6 +446,7 @@ impl Default for RawVideoSettings {
             keep_screen_awake: d.keep_screen_awake,
             share_audio: d.share_audio,
             gpu_encode: d.gpu_encode,
+            watch_buffer_ms: d.watch_buffer_ms,
         }
     }
 }
@@ -459,6 +477,7 @@ impl From<RawVideoSettings> for VideoSettings {
             keep_screen_awake: r.keep_screen_awake,
             share_audio: r.share_audio,
             gpu_encode: r.gpu_encode,
+            watch_buffer_ms: r.watch_buffer_ms.min(MAX_WATCH_BUFFER_MS),
         }
     }
 }
@@ -533,6 +552,7 @@ impl VideoSettings {
             keep_screen_awake: self.keep_screen_awake,
             share_audio: self.share_audio,
             gpu_encode: self.gpu_encode,
+            watch_buffer_ms: self.watch_buffer_ms,
             ..VideoSettings::default()
         };
         // Custom values start from Auto for the kept content.
@@ -542,6 +562,7 @@ impl VideoSettings {
     pub fn sanitized(mut self) -> Self {
         self.screen.custom = self.screen.custom.sanitized();
         self.camera.custom = self.camera.custom.sanitized();
+        self.watch_buffer_ms = self.watch_buffer_ms.min(MAX_WATCH_BUFFER_MS);
         self
     }
 }
@@ -676,6 +697,19 @@ pub struct CameraEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_buffer_maps_to_webrtc_seconds() {
+        assert_eq!(watch_buffer_seconds(0), None);
+        assert_eq!(watch_buffer_seconds(250), Some(0.25));
+        assert_eq!(watch_buffer_seconds(60_000), Some(2.0));
+        let v = VideoSettings {
+            watch_buffer_ms: 9999,
+            ..VideoSettings::default()
+        }
+        .sanitized();
+        assert_eq!(v.watch_buffer_ms, MAX_WATCH_BUFFER_MS);
+    }
 
     #[test]
     fn gpu_codec_prefers_av1_unless_h264_is_above() {
