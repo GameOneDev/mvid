@@ -394,10 +394,21 @@ impl MvidUi {
         shared
             .frames
             .set_notifier(Arc::new(move || ctx.request_repaint_after(REPAINT_ONCE)));
+        watchdog::spawn(shared.frames.clone());
         // Convert video on the GPU when rendering with wgpu: the frame store
         // then hands out YUV planes instead of converting to RGBA.
         // `MVID_CPU_VIDEO=1` keeps the CPU conversion (diagnostics, drivers
         // that misbehave).
+        if let Some(rs) = &cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            // `WGPU_BACKEND=dx12` / `vulkan` / `gl` picks another one.
+            tracing::info!(
+                backend = ?info.backend,
+                gpu = %info.name,
+                driver = %info.driver_info,
+                "window rendering"
+            );
+        }
         let gpu = if std::env::var_os("MVID_CPU_VIDEO").is_some_and(|v| v != "0") {
             None
         } else {
@@ -2266,8 +2277,10 @@ impl MvidUi {
         if self.shared.quit.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        watchdog::phase(watchdog::TEXTURES);
         let vm = self.shared.vm.lock().clone();
         let tiles = self.textures.sync(&ctx, &self.shared.frames);
+        watchdog::phase(watchdog::PANELS);
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -2293,8 +2306,10 @@ impl MvidUi {
             .resizable(true)
             .default_size(200.0)
             .show(ui, |ui| self.roster(ui, &vm));
+        watchdog::phase(watchdog::TILES);
         egui::CentralPanel::default_margins().show(ui, |ui| self.tiles(ui, &vm, &tiles));
         self.sync_stats_wanted(&tiles);
+        watchdog::phase(watchdog::DIALOGS);
         self.settings_window(&ctx, &vm);
         self.dialogs(&ctx, &vm);
         self.picker_window(&ctx);
@@ -2309,6 +2324,145 @@ impl MvidUi {
         if self.last_prompt != vm.p2p_prompt {
             self.last_prompt = vm.p2p_prompt.clone();
         }
+        watchdog::frame_done();
+    }
+}
+
+/// Finds out where the window hangs when it stops responding: the UI marks
+/// what it is doing; a thread logs a warning once it is stuck for
+/// [`STALL`](watchdog::STALL), naming the step, or, when the UI code finished
+/// but no frame follows while video keeps arriving, rendering/presenting.
+mod watchdog {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::media::FrameStore;
+
+    /// Between frames: egui painting/presenting, or waiting for events.
+    pub const IDLE: u8 = 0;
+    pub const TEXTURES: u8 = 1;
+    pub const PANELS: u8 = 2;
+    pub const TILES: u8 = 3;
+    pub const DIALOGS: u8 = 4;
+
+    pub const STALL: Duration = Duration::from_secs(5);
+
+    static PHASE: AtomicU8 = AtomicU8::new(IDLE);
+    static LAST_DONE_MS: AtomicU64 = AtomicU64::new(0);
+    /// Start of the current frame's UI work, and totals for the slow-frame
+    /// report (µs).
+    static FRAME_START_US: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static BUSY_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_US: AtomicU64 = AtomicU64::new(0);
+    /// How often to check for slow UI frames.
+    const REPORT_EVERY: Duration = Duration::from_secs(10);
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    fn now_ms() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn name(p: u8) -> &'static str {
+        match p {
+            TEXTURES => "updating video textures",
+            PANELS => "drawing the top/side panels",
+            TILES => "drawing the video tiles",
+            DIALOGS => "drawing settings or dialogs",
+            _ => "rendering/presenting the frame (egui/wgpu/GPU driver)",
+        }
+    }
+
+    fn now_us() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+
+    pub fn phase(p: u8) {
+        if p == TEXTURES {
+            FRAME_START_US.store(now_us(), Ordering::Relaxed);
+        }
+        PHASE.store(p, Ordering::Relaxed);
+    }
+
+    pub fn frame_done() {
+        PHASE.store(IDLE, Ordering::Relaxed);
+        LAST_DONE_MS.store(now_ms(), Ordering::Relaxed);
+        let start = FRAME_START_US.load(Ordering::Relaxed);
+        if start > 0 {
+            let us = now_us().saturating_sub(start);
+            FRAMES.fetch_add(1, Ordering::Relaxed);
+            BUSY_US.fetch_add(us, Ordering::Relaxed);
+            MAX_US.fetch_max(us, Ordering::Relaxed);
+        }
+    }
+
+    /// Every [`REPORT_EVERY`]: log the window's frame rate and the time our
+    /// UI code took per frame when it is slow (a window that gets laggy over
+    /// time shows here first).
+    fn report(since: &mut Instant) {
+        if since.elapsed() < REPORT_EVERY {
+            return;
+        }
+        let secs = since.elapsed().as_secs_f64();
+        *since = Instant::now();
+        let frames = FRAMES.swap(0, Ordering::Relaxed);
+        let busy = BUSY_US.swap(0, Ordering::Relaxed);
+        let max = MAX_US.swap(0, Ordering::Relaxed);
+        if frames == 0 {
+            return;
+        }
+        let avg_ms = busy as f64 / frames as f64 / 1000.0;
+        let max_ms = max as f64 / 1000.0;
+        if avg_ms >= 8.0 || max_ms >= 50.0 {
+            tracing::warn!(
+                fps = format!("{:.0}", frames as f64 / secs),
+                avg_ui_ms = format!("{avg_ms:.1}"),
+                max_ui_ms = format!("{max_ms:.1}"),
+                "window frames are slow"
+            );
+        }
+    }
+
+    pub fn spawn(frames: Arc<FrameStore>) {
+        frame_done();
+        let _ = std::thread::Builder::new()
+            .name("mvid-ui-watchdog".into())
+            .spawn(move || {
+                let mut warned: Option<u64> = None;
+                let mut last_seq = frames.seq();
+                let mut since = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    report(&mut since);
+                    let done = LAST_DONE_MS.load(Ordering::Relaxed);
+                    let stalled = Duration::from_millis(now_ms().saturating_sub(done));
+                    let seq = frames.seq();
+                    let video_moving = seq != last_seq;
+                    last_seq = seq;
+                    if let Some(at) = warned {
+                        if done != at {
+                            tracing::warn!("window responsive again");
+                            warned = None;
+                        }
+                        continue;
+                    }
+                    if stalled < STALL {
+                        continue;
+                    }
+                    let p = PHASE.load(Ordering::Relaxed);
+                    // Idle without new video is just a quiet window.
+                    if p != IDLE || video_moving {
+                        tracing::warn!(
+                            secs = stalled.as_secs(),
+                            stuck_in = name(p),
+                            "window not responding"
+                        );
+                        warned = Some(done);
+                    }
+                }
+            });
     }
 }
 

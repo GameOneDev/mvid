@@ -341,6 +341,11 @@ impl FrameStore {
         self.remote_shown.subscribe()
     }
 
+    /// Frames received so far (store-wide counter; diagnostics).
+    pub fn seq(&self) -> u64 {
+        self.last_seq.load(Ordering::Relaxed)
+    }
+
     /// Wake the UI (e.g. after a view-model change).
     pub fn wake(&self) {
         self.notify();

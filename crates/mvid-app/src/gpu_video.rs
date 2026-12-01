@@ -307,7 +307,15 @@ impl YuvRenderer {
                 self.create_tile(w, h)
             }
         };
-        let staged = self.free_staging(&mut tile);
+        // All upload buffers still in flight: the GPU is behind (a busy GPU,
+        // a large window). Skip this frame and keep showing the last one.
+        // Staging it anyway (`Queue::write_texture`) queued more GPU work than
+        // it could finish, so the backlog grew without bound: the window got
+        // laggier over time, and a resize (which waits for the queue to drain
+        // before recreating the swapchain) froze it for seconds.
+        let Some(staged) = self.free_staging(&mut tile) else {
+            return tile;
+        };
         let (cw, ch) = img.chroma_size();
         let planes = [
             (&tile.planes[0], &img.y, w, h),
@@ -336,8 +344,8 @@ impl YuvRenderer {
             height: ph,
             depth_or_array_layers: 1,
         };
-        if let Some(i) = staged {
-            let st = &tile.staging[i];
+        {
+            let st = &tile.staging[staged];
             let (layout, _) = staging_layout(w, h);
             {
                 let mut view = st.buf.get_mapped_range_mut(..);
@@ -371,20 +379,6 @@ impl YuvRenderer {
                     extent(*pw, *ph),
                 );
             }
-        } else {
-            // All upload buffers still in flight (GPU behind): let wgpu stage.
-            for (tex, data, pw, ph) in planes {
-                self.queue.write_texture(
-                    texture(tex),
-                    &data[..(pw * ph) as usize],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(pw),
-                        rows_per_image: Some(ph),
-                    },
-                    extent(pw, ph),
-                );
-            }
         }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -405,15 +399,13 @@ impl YuvRenderer {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([enc.finish()]);
-        if let Some(i) = staged {
-            // Writable again once the GPU has copied out of it.
-            let ready = tile.staging[i].ready.clone();
-            tile.staging[i]
-                .buf
-                .map_async(wgpu::MapMode::Write, .., move |r| {
-                    ready.store(r.is_ok(), Ordering::Release);
-                });
-        }
+        // Writable again once the GPU has copied out of it.
+        let ready = tile.staging[staged].ready.clone();
+        tile.staging[staged]
+            .buf
+            .map_async(wgpu::MapMode::Write, .., move |r| {
+                ready.store(r.is_ok(), Ordering::Release);
+            });
         tile
     }
 
