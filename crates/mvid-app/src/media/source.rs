@@ -140,7 +140,9 @@ impl FrameOut {
                 buffer = buffer.scale(nw as i32, nh as i32);
             }
         }
-        if let Some(p) = &self.preview {
+        if let Some(p) = &self.preview
+            && p.wants_preview(self.tile)
+        {
             let now = Instant::now();
             let mut last = self.last_preview.lock();
             if last.is_none_or(|t| now.duration_since(t) >= self.preview_interval) {
@@ -221,7 +223,9 @@ impl FrameOut {
 
     /// Whether the preview wants a picture now ([`FrameOut::preview_nv12`]).
     pub fn preview_due(&self) -> bool {
-        self.preview.is_some()
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.wants_preview(self.tile))
             && self
                 .last_preview
                 .lock()

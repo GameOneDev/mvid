@@ -97,6 +97,12 @@ pub trait FrameSink: Send + Sync + 'static {
     fn wants(&self, _tile: TileKey) -> bool {
         true
     }
+    /// Whether a local preview frame of `tile` would be shown now (the UI
+    /// hides your own preview while mvid is in the background). Capture
+    /// paths skip preparing preview frames when not.
+    fn wants_preview(&self, _tile: TileKey) -> bool {
+        true
+    }
     /// Changes whenever the answer of [`FrameSink::wants`] may have changed;
     /// `None` when it never does.
     fn demand_changes(&self) -> Option<watch::Receiver<()>> {
@@ -509,6 +515,15 @@ impl FrameSink for FrameStore {
         self.notify();
     }
 
+    fn wants_preview(&self, tile: TileKey) -> bool {
+        let shown = match &*self.demand.lock() {
+            Demand::All => true,
+            Demand::Only(m) => m.contains_key(&tile),
+        };
+        // Unknown tile: its first frame makes it appear in the UI.
+        shown || !self.tiles.lock().contains_key(&tile)
+    }
+
     fn wants(&self, tile: TileKey) -> bool {
         if !self.pause_hidden.load(Ordering::Relaxed) {
             return true;
@@ -665,6 +680,23 @@ pub async fn read_track_tapped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_preview_is_skipped_when_not_shown() {
+        use livekit::webrtc::prelude::I420Buffer;
+        let store = FrameStore::new(1000, 64);
+        let me = TileKey::local(StreamKind::Screen);
+        let other = TileKey::remote(7, StreamKind::Screen);
+        // Nothing known yet: the first frame must reach the UI.
+        assert!(store.wants_preview(me));
+        store.on_frame(me, &I420Buffer::new(16, 8));
+        assert!(store.wants_preview(me));
+        // mvid in the background: the UI shows only other people's tiles.
+        store.set_visible_tiles([(other, [64, 36])].into_iter().collect());
+        assert!(!store.wants_preview(me));
+        store.set_visible_tiles([(me, [64, 36]), (other, [64, 36])].into_iter().collect());
+        assert!(store.wants_preview(me));
+    }
 
     #[test]
     fn fit_width_keeps_aspect() {

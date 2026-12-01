@@ -118,6 +118,9 @@ share. That is normal.
   **Camera**. When you share your screen, the people in your channel see
   "Alice started sharing their screen." in Mumble's chat log (with "Start the
   mvid app to watch" added for people whose app is not running).
+  While the mvid window is in the background, your own preview pauses (the
+  tile says you are streaming; stats stay visible); the stream itself and
+  other people's videos go on.
 - **Computer audio.** A screen share includes the sound your computer plays,
   (turn it off with **⚙ Settings → Share computer audio when
   sharing my screen**):

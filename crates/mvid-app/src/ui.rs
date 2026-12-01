@@ -103,6 +103,41 @@ fn stable_tile_px(last: [u32; 2], now: [u32; 2]) -> [u32; 2] {
     now.map(|v| v.max(16).div_ceil(16) * 16)
 }
 
+/// The largest size of aspect ratio `aspect` inside `cell`.
+fn fit_aspect(cell: Vec2, aspect: f32) -> Vec2 {
+    let s = Vec2::new(cell.x, cell.x / aspect);
+    if s.y > cell.y {
+        Vec2::new(cell.y * aspect, cell.y)
+    } else {
+        s
+    }
+}
+
+/// Your own tile while mvid is in the background: no picture, a note that
+/// the stream is still going out (the stats overlay is drawn on top).
+fn paint_paused_preview(ui: &egui::Ui, rect: egui::Rect, kind: StreamKind) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    let what = match kind {
+        StreamKind::Screen => "your screen",
+        StreamKind::Camera => "your camera",
+    };
+    painter.text(
+        rect.center() - Vec2::new(0.0, 10.0),
+        egui::Align2::CENTER_CENTER,
+        format!("● You are streaming {what}"),
+        egui::FontId::proportional(18.0),
+        Color32::LIGHT_RED,
+    );
+    painter.text(
+        rect.center() + Vec2::new(0.0, 14.0),
+        egui::Align2::CENTER_CENTER,
+        "Preview paused while mvid is in the background",
+        egui::FontId::proportional(13.0),
+        ui.visuals().weak_text_color(),
+    );
+}
+
 /// mvid's screen/window picker (Windows). The sources (with thumbnails) are
 /// listed on a background thread: `PrintWindow` takes a moment per window.
 struct Picker {
@@ -774,9 +809,17 @@ impl MvidUi {
         let px = [(cell.x * ppp).ceil() as u32, (cell.y * ppp).ceil() as u32];
         self.tile_px = stable_tile_px(self.tile_px, px);
         let px = self.tile_px;
-        self.shared
-            .frames
-            .set_visible_tiles(shown.iter().map(|&t| (t, px)).collect());
+        // While mvid is in the background your own preview pauses (nothing
+        // is converted or copied back for it); others' streams go on.
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        let paused = |t: &TileKey| !focused && t.owner == Owner::Local;
+        self.shared.frames.set_visible_tiles(
+            shown
+                .iter()
+                .filter(|t| !paused(t))
+                .map(|&t| (t, px))
+                .collect(),
+        );
         let stats_all = vm.config.video.show_stats_all;
         let stats = self.shared.stats.lock().clone();
         let idle = self.shared.stats_idle.lock().clone();
@@ -786,7 +829,15 @@ impl MvidUi {
                 ui.vertical(|ui| {
                     // Sense::click covers every mouse button: left click
                     // enlarges, right click opens the menu.
-                    let r = if let Some((tex, _, size)) = self.textures.get(tile) {
+                    let r = if paused(tile) {
+                        // Same size as the picture, so the layout stays put.
+                        let s = self.textures.get(tile).map_or(cell, |(_, _, size)| {
+                            fit_aspect(cell, size[0] as f32 / size[1].max(1) as f32)
+                        });
+                        let r = ui.allocate_response(s, egui::Sense::click());
+                        paint_paused_preview(ui, r.rect, tile.kind);
+                        r
+                    } else if let Some((tex, _, size)) = self.textures.get(tile) {
                         let aspect = size[0] as f32 / size[1].max(1) as f32;
                         let mut s = Vec2::new(cell.x, cell.x / aspect);
                         if s.y > cell.y {
