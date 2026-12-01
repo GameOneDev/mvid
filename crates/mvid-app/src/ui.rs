@@ -1128,6 +1128,24 @@ impl MvidUi {
                              higher frame rates with less CPU. Falls back to the processor when \
                              no hardware encoder is found. Applies from the next share.",
                         );
+                    ui.add_enabled_ui(v.gpu_encode, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("GPU codec");
+                            egui::ComboBox::from_id_salt("gpu-codec")
+                                .selected_text(v.gpu_codec.label())
+                                .show_ui(ui, |ui| {
+                                    for c in crate::settings::GpuCodec::ALL {
+                                        ui.selectable_value(&mut v.gpu_codec, c, c.label());
+                                    }
+                                });
+                        });
+                    });
+                    hint(
+                        ui,
+                        "AV1 needs an NVIDIA RTX 40, AMD RX 7000, Intel Arc or newer GPU (else \
+                         H.264 is used). Viewers decode AV1 on the processor, which costs them \
+                         more at very high frame rates.",
+                    );
                 }
             }
         }

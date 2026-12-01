@@ -1,23 +1,26 @@
-//! H.264 encoding on the GPU via a Media Foundation hardware encoder MFT
-//! (NVIDIA NVENC, AMD AMF or Intel Quick Sync, whichever Windows lists).
+//! H.264 or AV1 encoding on the GPU via a Media Foundation hardware encoder
+//! MFT (NVIDIA NVENC, AMD AMF or Intel Quick Sync, whichever Windows lists;
+//! AV1 needs a GPU with an AV1 encoder).
 //!
 //! The bundled libwebrtc has no hardware encoder on Windows. Screen shares
 //! therefore encode here and hand libwebrtc finished access units through a
 //! pre-encoded source (`NativeVideoSource::new_encoded`, pass-through
 //! encoder). Keyframe and bitrate requests from the senders come back through
-//! that source and are applied with [`H264Encoder::request_keyframe`] and
-//! [`H264Encoder::set_bitrate`].
+//! that source and are applied with [`HwEncoder::request_keyframe`] and
+//! [`HwEncoder::set_bitrate`].
 //!
 //! Hardware MFTs are asynchronous: they announce `METransformNeedInput` and
-//! `METransformHaveOutput` events. [`H264Encoder::encode`] is called once per
+//! `METransformHaveOutput` events. [`HwEncoder::encode`] is called once per
 //! captured frame on the capture thread; it feeds the frame when the encoder
 //! asked for input (otherwise the frame is skipped, the GPU is behind) and
 //! collects whatever output is ready, waiting a few milliseconds for the
 //! frame it just fed (low-latency mode delivers one output per input).
 //!
-//! Input is NV12 in system memory (converted from I420 on the CPU), output
-//! Annex-B High profile without B-frames, constant bitrate. Keyframes carry
-//! SPS/PPS (prepended from the output type when the encoder leaves them out).
+//! Input is NV12 (system memory, or D3D11 textures with `open_d3d`), constant
+//! bitrate, no B-frames. H.264: Annex-B High profile, keyframes carry SPS/PPS
+//! (prepended from the output type when the encoder leaves them out). AV1:
+//! Main 4:2:0 8-bit OBUs; libwebrtc's pass-through normalises them and keeps
+//! the sequence header on keyframes.
 
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -40,8 +43,9 @@ use ::windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR,
+    eAVEncH264VProfile_High,
 };
 use ::windows::Win32::Media::MediaFoundation::{MF_SA_D3D11_AWARE, MFT_MESSAGE_SET_D3D_MANAGER};
 use ::windows::Win32::System::Com::{
@@ -50,7 +54,9 @@ use ::windows::Win32::System::Com::{
 use ::windows::Win32::System::Variant::VARIANT;
 use ::windows::core::{GUID, Interface, PWSTR};
 
-/// How long [`H264Encoder::encode`] waits for the frame it just fed.
+use crate::settings::GpuCodec;
+
+/// How long [`HwEncoder::encode`] waits for the frame it just fed.
 const OUTPUT_WAIT: Duration = Duration::from_millis(40);
 /// A keyframe at least this often, so a lost one heals without a request.
 const KEYFRAME_EVERY_S: u32 = 10;
@@ -106,8 +112,9 @@ impl Drop for MfGuard {
     }
 }
 
-/// A running hardware H.264 encoder for one picture size.
-pub struct H264Encoder {
+/// A running hardware H.264 or AV1 encoder for one picture size.
+pub struct HwEncoder {
+    kind: GpuCodec,
     mft: IMFTransform,
     events: IMFMediaEventGenerator,
     codec: Option<ICodecAPI>,
@@ -129,18 +136,25 @@ pub struct H264Encoder {
     _mf: MfGuard,
 }
 
-/// Hardware NV12 -> H.264 encoders, best first.
+fn subtype(kind: GpuCodec) -> GUID {
+    match kind {
+        GpuCodec::H264 => MFVideoFormat_H264,
+        GpuCodec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Hardware NV12 -> `kind` encoders, best first.
 ///
 /// # Safety
 /// COM and Media Foundation are started on this thread.
-unsafe fn hardware_encoders() -> Vec<IMFActivate> {
+unsafe fn hardware_encoders(kind: GpuCodec) -> Vec<IMFActivate> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: subtype(kind),
     };
     let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut n = 0u32;
@@ -194,29 +208,37 @@ fn set_codec(codec: &ICodecAPI, api: &GUID, value: VARIANT) -> bool {
     unsafe { codec.SetValue(api, &value).is_ok() }
 }
 
-impl H264Encoder {
+impl HwEncoder {
     /// Open the first hardware encoder that accepts `width`x`height` at
     /// `fps` and `bitrate` bits/s. Must stay on the calling thread.
-    pub fn open(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
-        Self::open_with(width, height, fps, bitrate, None)
+    pub fn open(
+        kind: GpuCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self, String> {
+        Self::open_with(kind, width, height, fps, bitrate, None)
     }
 
-    /// Like [`H264Encoder::open`], reading NV12 textures of `device`
-    /// ([`H264Encoder::encode_texture`]) instead of system memory. Only
+    /// Like [`HwEncoder::open`], reading NV12 textures of `device`
+    /// ([`HwEncoder::encode_texture`]) instead of system memory. Only
     /// encoders that are D3D11-aware (and on that device's GPU) accept.
     /// `device` must be multithread-protected (the MFT uses it from its
     /// own threads).
     pub fn open_d3d(
+        kind: GpuCodec,
         device: &ID3D11Device,
         width: u32,
         height: u32,
         fps: u32,
         bitrate: u32,
     ) -> Result<Self, String> {
-        Self::open_with(width, height, fps, bitrate, Some(device))
+        Self::open_with(kind, width, height, fps, bitrate, Some(device))
     }
 
     fn open_with(
+        kind: GpuCodec,
         width: u32,
         height: u32,
         fps: u32,
@@ -239,15 +261,17 @@ impl H264Encoder {
             },
         };
         // SAFETY: COM/MF started above (on this thread).
-        let candidates = unsafe { hardware_encoders() };
+        let candidates = unsafe { hardware_encoders(kind) };
         if candidates.is_empty() {
-            return Err("no hardware H.264 encoder".into());
+            return Err(format!("no hardware {kind:?} encoder"));
         }
         let mut last_err = String::new();
         for a in candidates {
             let name = friendly_name(&a);
             // SAFETY: documented activation; the object is shut down on drop.
-            match unsafe { Self::configure(&a, width, height, fps, bitrate, manager.as_ref()) } {
+            match unsafe {
+                Self::configure(&a, kind, width, height, fps, bitrate, manager.as_ref())
+            } {
                 Ok(parts) => {
                     tracing::info!(
                         encoder = %name,
@@ -256,9 +280,11 @@ impl H264Encoder {
                         fps,
                         kbps = bitrate / 1000,
                         gpu_input = manager.is_some(),
-                        "GPU H.264 encoder"
+                        codec = ?kind,
+                        "GPU encoder"
                     );
-                    let mut e = Self::from_parts(parts, name, width, height, fps, bitrate, mf);
+                    let mut e =
+                        Self::from_parts(parts, kind, name, width, height, fps, bitrate, mf);
                     e._manager = manager;
                     return Ok(e);
                 }
@@ -278,6 +304,7 @@ impl H264Encoder {
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
         p: Parts,
+        kind: GpuCodec,
         name: String,
         width: u32,
         height: u32,
@@ -286,6 +313,7 @@ impl H264Encoder {
         mf: MfGuard,
     ) -> Self {
         Self {
+            kind,
             mft: p.mft,
             events: p.events,
             codec: p.codec,
@@ -308,8 +336,10 @@ impl H264Encoder {
 
     /// # Safety
     /// COM/MF started on this thread.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn configure(
         a: &IMFActivate,
+        kind: GpuCodec,
         width: u32,
         height: u32,
         fps: u32,
@@ -363,13 +393,22 @@ impl H264Encoder {
 
             let out: IMFMediaType = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &subtype(kind))?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             out.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            match kind {
+                GpuCodec::H264 => {
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?
+                }
+                // Main 4:2:0 8-bit: what WebRTC's AV1 decoders expect.
+                GpuCodec::Av1 => {
+                    let _ =
+                        out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncAV1VProfile_Main_420_8.0 as u32);
+                }
+            }
             mft.SetOutputType(output_id, &out, 0)?;
 
             let input: IMFMediaType = MFCreateMediaType()?;
@@ -440,11 +479,11 @@ impl H264Encoder {
     }
 
     /// Encode an NV12 texture of the device given to
-    /// [`H264Encoder::open_d3d`] (same size as the encoder). The texture must
+    /// [`HwEncoder::open_d3d`] (same size as the encoder). The texture must
     /// not be written again until a few more frames were encoded.
     ///
     /// Pipelined: does not wait for this frame's output (it comes from a
-    /// later call or [`H264Encoder::poll`]), so encoder latency does not
+    /// later call or [`HwEncoder::poll`]), so encoder latency does not
     /// lower the capture rate.
     pub fn encode_texture(
         &mut self,
@@ -579,8 +618,18 @@ impl H264Encoder {
             let keyframe = sample
                 .GetUINT32(&MFSampleExtension_CleanPoint)
                 .map(|v| v != 0)
-                .unwrap_or_else(|_| has_nal(&data, 5));
-            if keyframe && !has_nal(&data, 7) && !self.sequence_header.is_empty() {
+                .unwrap_or_else(|_| match self.kind {
+                    GpuCodec::H264 => has_nal(&data, 5),
+                    GpuCodec::Av1 => has_obu(&data, OBU_SEQUENCE_HEADER),
+                });
+            // H.264: SPS/PPS on every keyframe. AV1: libwebrtc's pass-through
+            // caches the sequence header and re-inserts it on keyframes (the
+            // output type's header is an av1C record, not OBUs).
+            if self.kind == GpuCodec::H264
+                && keyframe
+                && !has_nal(&data, 7)
+                && !self.sequence_header.is_empty()
+            {
                 let mut with = self.sequence_header.clone();
                 with.extend_from_slice(&data);
                 data = with;
@@ -628,7 +677,7 @@ impl H264Encoder {
     }
 }
 
-impl Drop for H264Encoder {
+impl Drop for HwEncoder {
     fn drop(&mut self) {
         // SAFETY: end the stream before the MFT is released.
         unsafe {
@@ -713,6 +762,47 @@ fn fill_nv12(f: &I420Planes<'_>, w: usize, h: usize, dst: &mut [u8]) {
     }
 }
 
+/// AV1 `OBU_SEQUENCE_HEADER`.
+const OBU_SEQUENCE_HEADER: u8 = 1;
+
+/// Whether AV1 low-overhead bitstream `data` (OBUs with size fields)
+/// contains an OBU of `obu_type`.
+fn has_obu(data: &[u8], obu_type: u8) -> bool {
+    let mut i = 0;
+    while i < data.len() {
+        let header = data[i];
+        let ty = (header >> 3) & 0x0f;
+        if ty == obu_type {
+            return true;
+        }
+        let has_ext = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        i += 1 + usize::from(has_ext);
+        if !has_size {
+            return false; // last OBU runs to the end
+        }
+        // leb128 size
+        let mut size: u64 = 0;
+        let mut shift = 0;
+        loop {
+            let Some(&b) = data.get(i) else {
+                return false;
+            };
+            i += 1;
+            size |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 56 {
+                return false;
+            }
+        }
+        i = i.saturating_add(size as usize);
+    }
+    false
+}
+
 /// Whether Annex-B `data` contains a NAL unit of `nal_type`.
 fn has_nal(data: &[u8], nal_type: u8) -> bool {
     let mut i = 0;
@@ -750,6 +840,18 @@ mod tests {
         let mut dst = vec![0u8; 4 * 2 + 4];
         fill_nv12(&f, 4, 2, &mut dst);
         assert_eq!(dst, vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 11, 21]);
+    }
+
+    #[test]
+    fn finds_av1_obus() {
+        // Temporal delimiter (type 2, size 0), sequence header (type 1,
+        // size 3), frame (type 6, size 2).
+        let key = [0x12, 0x00, 0x0a, 0x03, 1, 2, 3, 0x32, 0x02, 9, 9];
+        assert!(has_obu(&key, OBU_SEQUENCE_HEADER));
+        let delta = [0x12, 0x00, 0x32, 0x02, 9, 9];
+        assert!(!has_obu(&delta, OBU_SEQUENCE_HEADER));
+        // Truncated size field: no panic.
+        assert!(!has_obu(&[0x32, 0x80], OBU_SEQUENCE_HEADER));
     }
 
     #[test]

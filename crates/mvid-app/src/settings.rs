@@ -132,6 +132,37 @@ impl Degradation {
     }
 }
 
+/// The codec of GPU encoding (Windows hardware encoders).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuCodec {
+    /// Every GPU encoder has it; cheapest to decode.
+    #[default]
+    H264,
+    /// Better picture at the same bitrate; needs an AV1 encoder (NVIDIA RTX
+    /// 40+, AMD RX 7000+, Intel Arc). Viewers decode it in software.
+    Av1,
+}
+
+impl GpuCodec {
+    pub const ALL: [GpuCodec; 2] = [GpuCodec::H264, GpuCodec::Av1];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuCodec::H264 => "H.264 (every GPU, light to watch)",
+            GpuCodec::Av1 => "AV1 (sharper at the same bitrate, newer GPUs)",
+        }
+    }
+
+    /// The RTP codec it is sent as.
+    pub fn codec(self) -> Codec {
+        match self {
+            GpuCodec::H264 => Codec::H264,
+            GpuCodec::Av1 => Codec::Av1,
+        }
+    }
+}
+
 /// Video codecs the settings can prefer.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -317,6 +348,9 @@ pub struct VideoSettings {
     /// Encode screen shares with the GPU's H.264 encoder where mvid has
     /// one (Windows: Media Foundation). Applies from the next share.
     pub gpu_encode: bool,
+    /// Which codec GPU encoding uses (falls back to H.264 when the GPU has
+    /// no encoder for it).
+    pub gpu_codec: GpuCodec,
 }
 
 impl Default for VideoSettings {
@@ -335,6 +369,7 @@ impl Default for VideoSettings {
             keep_screen_awake: true,
             share_audio: true,
             gpu_encode: true,
+            gpu_codec: GpuCodec::H264,
         }
     }
 }
@@ -370,6 +405,7 @@ struct RawVideoSettings {
     keep_screen_awake: bool,
     share_audio: bool,
     gpu_encode: bool,
+    gpu_codec: GpuCodec,
 }
 
 impl Default for RawVideoSettings {
@@ -383,6 +419,7 @@ impl Default for RawVideoSettings {
             keep_screen_awake: d.keep_screen_awake,
             share_audio: d.share_audio,
             gpu_encode: d.gpu_encode,
+            gpu_codec: d.gpu_codec,
         }
     }
 }
@@ -413,6 +450,7 @@ impl From<RawVideoSettings> for VideoSettings {
             keep_screen_awake: r.keep_screen_awake,
             share_audio: r.share_audio,
             gpu_encode: r.gpu_encode,
+            gpu_codec: r.gpu_codec,
         }
     }
 }
@@ -487,6 +525,7 @@ impl VideoSettings {
             keep_screen_awake: self.keep_screen_awake,
             share_audio: self.share_audio,
             gpu_encode: self.gpu_encode,
+            gpu_codec: self.gpu_codec,
             ..VideoSettings::default()
         };
         // Custom values start from Auto for the kept content.

@@ -1488,7 +1488,7 @@ impl Core {
         p.pre_encoded = self
             .local
             .get(&kind)
-            .is_some_and(|l| l.video.is_pre_encoded());
+            .and_then(|l| l.video.pre_encoded_codec());
         p
     }
 
@@ -1905,6 +1905,7 @@ impl Core {
         // GPU H.264 (Windows) when on and a hardware encoder opens.
         let gpu_encode = self.cfg.video.gpu_encode.then(|| GpuEncode {
             bitrate_bps: params.max_bitrate_bps().min(u64::from(u32::MAX)) as u32,
+            codec: self.cfg.video.gpu_codec,
         });
         let res = if self.test_pattern {
             let p = TestPattern::new(1280, 720, params.max_fps);
@@ -2159,7 +2160,7 @@ impl Core {
             .set_local_track(kind, Some(l.track()));
         self.p2p
             .backend_mut()
-            .set_local_pre_encoded(kind, l.is_pre_encoded());
+            .set_local_pre_encoded(kind, l.pre_encoded_codec());
         self.local.insert(
             kind,
             Local {
@@ -2206,7 +2207,7 @@ impl Core {
             }
         }
         self.p2p.backend_mut().set_local_track(kind, None);
-        self.p2p.backend_mut().set_local_pre_encoded(kind, false);
+        self.p2p.backend_mut().set_local_pre_encoded(kind, None);
         if kind == StreamKind::Screen {
             self.stop_screen_audio();
         }

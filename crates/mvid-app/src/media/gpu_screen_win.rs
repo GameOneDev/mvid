@@ -8,7 +8,7 @@
 //!   -> D3D11 video processor: BGRA -> NV12 (BT.601 limited), scaled to the
 //!      stream's height cap, into a small ring of textures
 //!   -> Media Foundation hardware H.264 encoder reading those textures
-//!      (`H264Encoder::open_d3d`, shared multithread-protected device)
+//!      (`HwEncoder::open_d3d`, shared multithread-protected device)
 //!   -> access units to the pre-encoded libwebrtc source
 //! ```
 //!
@@ -65,7 +65,7 @@ use ::windows::Win32::System::WinRT::Direct3D11::{
 use ::windows::core::{Interface, PCSTR, s};
 
 use super::capture_source::ScreenSource;
-use super::hw_encoder_win::H264Encoder;
+use super::hw_encoder_win::HwEncoder;
 use super::screen_wgc::{ColorInfo, WINDOW_CLOSED, capture_item, source_gone};
 use super::source::{ErrorFn, FrameOut, sleep_until};
 
@@ -298,7 +298,7 @@ struct Stage {
     vp_input: ID3D11VideoProcessorInputView,
     ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     preview: ID3D11Texture2D,
-    encoder: H264Encoder,
+    encoder: HwEncoder,
 }
 
 /// The open capture: device, WGC session, color conversion.
@@ -314,6 +314,8 @@ struct Pipeline {
     hdr: bool,
     tone: Option<ToneMap>,
     stage: Option<Stage>,
+    /// The GPU codec of the share (H.264 or AV1).
+    codec: crate::settings::GpuCodec,
     fps: u32,
 }
 
@@ -397,6 +399,7 @@ impl Pipeline {
                 hdr,
                 tone,
                 stage: None,
+                codec: crate::settings::GpuCodec::H264,
                 fps,
             })
         }
@@ -532,7 +535,7 @@ impl Pipeline {
                 ring.push((t, view.ok_or_else(|| err("vp output"))?));
             }
             let preview = texture(&self.device, tw, th, DXGI_FORMAT_NV12, 0, true)?;
-            let encoder = H264Encoder::open_d3d(&self.device, tw, th, self.fps, bitrate)
+            let encoder = HwEncoder::open_d3d(self.codec, &self.device, tw, th, self.fps, bitrate)
                 .map_err(|e| err(&e))?;
             self.stage = Some(Stage {
                 size,
@@ -661,6 +664,7 @@ pub fn run(
     // SAFETY: balanced by ComGuard (declared first: dropped last).
     let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
     let mut p = Pipeline::open(source, color, include_cursor, fps).map_err(|e| e.to_string())?;
+    p.codec = out.gpu_codec().unwrap_or_default();
     {
         let (w, h) = (
             p.pool_size.Width.max(2) as u32,

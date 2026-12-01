@@ -503,6 +503,25 @@ mod tests {
     /// "Share computer audio": on unless the file says off (also in files
     /// written before the setting existed), and saved.
     #[test]
+    fn gpu_codec_defaults_to_h264_and_persists() {
+        use crate::settings::GpuCodec;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[video]\ngpu_encode = true\n").unwrap();
+        let mut cfg = Config::load_or_create(&path).unwrap();
+        assert_eq!(cfg.video.gpu_codec, GpuCodec::H264);
+        cfg.video.gpu_codec = GpuCodec::Av1;
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("gpu_codec = \"av1\""), "{text}");
+        assert_eq!(
+            Config::load_or_create(&path).unwrap().video.gpu_codec,
+            GpuCodec::Av1
+        );
+        assert_eq!(GpuCodec::Av1.codec(), crate::settings::Codec::Av1);
+    }
+
+    #[test]
     fn share_audio_defaults_on_and_persists() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

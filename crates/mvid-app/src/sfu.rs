@@ -49,9 +49,9 @@ pub struct PublishParams {
     pub max_fps: f64,
     pub simulcast: bool,
     pub degradation: DegradationPreference,
-    /// The source carries mvid's own H.264 (GPU encoding): publish H.264
-    /// through libwebrtc's pass-through encoder, no simulcast.
-    pub pre_encoded: bool,
+    /// The source carries mvid's own encoding (GPU) in this codec: publish
+    /// it through libwebrtc's pass-through encoder, no simulcast.
+    pub pre_encoded: Option<Codec>,
 }
 
 impl PublishParams {
@@ -64,22 +64,22 @@ impl PublishParams {
             max_fps: f64::from(p.max_fps),
             simulcast: p.simulcast,
             degradation: p.degradation.to_webrtc(),
-            pre_encoded: false,
+            pre_encoded: None,
         }
     }
 }
 
 /// LiveKit publish options for `kind` with `p`.
 pub fn publish_options(kind: StreamKind, p: &PublishParams) -> TrackPublishOptions {
-    if p.pre_encoded {
+    if let Some(codec) = p.pre_encoded {
         return TrackPublishOptions {
             simulcast: false,
-            video_codec: VideoCodec::H264,
+            video_codec: codec.to_livekit(),
             video_encoder: VideoEncoderBackend::PreEncoded,
             ..publish_options(
                 kind,
                 &PublishParams {
-                    pre_encoded: false,
+                    pre_encoded: None,
                     ..p.clone()
                 },
             )

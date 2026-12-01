@@ -13,7 +13,7 @@ use livekit::webrtc::video_source::native::NativeVideoSource;
 use mvid_proto::StreamKind;
 
 use super::{FrameSink, TileKey};
-use crate::settings::MAX_FPS;
+use crate::settings::{Codec, GpuCodec, MAX_FPS};
 
 /// Live caps on what a source sends: picture height (frames are scaled
 /// down to it) and frame rate (capture loops pace themselves by it). Shared
@@ -77,6 +77,9 @@ pub struct FrameOut {
 pub struct GpuEncode {
     /// Starting bitrate (bits/s) until libwebrtc asks for another.
     pub bitrate_bps: u32,
+    /// Wanted codec ([`LocalVideo::start_with`] falls back to H.264 when
+    /// the GPU has no encoder for it).
+    pub codec: GpuCodec,
 }
 
 impl FrameOut {
@@ -199,13 +202,22 @@ impl FrameOut {
             .map(|r| r.target_bitrate_bps.min(u64::from(u32::MAX)) as u32)
     }
 
-    /// Send one H.264 access unit (Annex-B) to the pre-encoded source.
+    /// The codec GPU encoding uses (`None`: libwebrtc encodes).
+    pub fn gpu_codec(&self) -> Option<GpuCodec> {
+        self.gpu.map(|g| g.codec)
+    }
+
+    /// Send one encoded access unit (H.264 Annex-B or AV1 OBUs, the GPU
+    /// codec) to the pre-encoded source.
     pub fn send_access_unit(&self, data: &[u8], keyframe: bool, width: u32, height: u32) {
         use livekit::webrtc::video_frame::{
             EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame,
         };
         let frame = EncodedVideoFrame {
-            codec: EncodedVideoCodec::H264,
+            codec: match self.gpu_codec() {
+                Some(GpuCodec::Av1) => EncodedVideoCodec::AV1,
+                _ => EncodedVideoCodec::H264,
+            },
             payload: data,
             // 0: libwebrtc stamps it with the current time.
             timestamp_us: 0,
@@ -279,13 +291,10 @@ impl FrameOut {
     /// hand the access units to the pre-encoded source.
     #[cfg(target_os = "windows")]
     fn push_encoded(&self, g: GpuEncode, buffer: &I420Buffer) {
-        use super::hw_encoder_win::{H264Encoder, I420Planes};
-        use livekit::webrtc::video_frame::{
-            EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame,
-        };
+        use super::hw_encoder_win::{HwEncoder, I420Planes};
 
         struct State {
-            enc: Option<H264Encoder>,
+            enc: Option<HwEncoder>,
             failed: bool,
             bitrate: u32,
             epoch: Instant,
@@ -315,7 +324,7 @@ impl FrameOut {
                 // keyframe).
                 st.enc = None;
                 let fps = self.limits.as_ref().map_or(30, |l| l.max_fps());
-                match H264Encoder::open(w, h, fps, st.bitrate) {
+                match HwEncoder::open(g.codec, w, h, fps, st.bitrate) {
                     Ok(e) => st.enc = Some(e),
                     Err(e) => {
                         tracing::error!(error = %e, w, h, "GPU encoder failed to open");
@@ -341,23 +350,7 @@ impl FrameOut {
             match enc.encode(&planes, ts) {
                 Ok(units) => {
                     for au in units {
-                        let frame = EncodedVideoFrame {
-                            codec: EncodedVideoCodec::H264,
-                            payload: &au.data,
-                            // 0: libwebrtc stamps it with the current time.
-                            timestamp_us: 0,
-                            frame_type: if au.keyframe {
-                                EncodedFrameType::Key
-                            } else {
-                                EncodedFrameType::Delta
-                            },
-                            resolution: VideoResolution {
-                                width: au.width,
-                                height: au.height,
-                            },
-                            frame_metadata: None,
-                        };
-                        self.source.capture_encoded_frame(&frame);
+                        self.send_access_unit(&au.data, au.keyframe, au.width, au.height);
                     }
                 }
                 Err(e) => {
@@ -474,7 +467,13 @@ impl LocalVideo {
             limits,
             gpu_encode,
         } = opts;
-        let gpu = gpu_encode.filter(|_| gpu_encoder_works());
+        // The wanted codec, else H.264, else libwebrtc encodes.
+        let gpu = gpu_encode.and_then(|g| {
+            [g.codec, GpuCodec::H264]
+                .into_iter()
+                .find(|&c| gpu_encoder_works(c))
+                .map(|codec| GpuEncode { codec, ..g })
+        });
         let source = if gpu.is_some() {
             NativeVideoSource::new_encoded(resolution)
         } else {
@@ -536,10 +535,16 @@ impl LocalVideo {
         self.track.clone()
     }
 
-    /// Whether frames are encoded by mvid (H.264 on the GPU): senders must
-    /// use libwebrtc's pass-through encoder and negotiate H.264.
+    /// Whether frames are encoded by mvid (on the GPU): senders must use
+    /// libwebrtc's pass-through encoder and negotiate
+    /// [`LocalVideo::pre_encoded_codec`].
     pub fn is_pre_encoded(&self) -> bool {
         self.out.is_pre_encoded()
+    }
+
+    /// The codec of mvid's own encoding, if it encodes.
+    pub fn pre_encoded_codec(&self) -> Option<Codec> {
+        self.out.gpu_codec().map(GpuCodec::codec)
     }
 
     /// Whether the source has produced a frame.
@@ -570,26 +575,32 @@ impl Drop for LocalVideo {
     }
 }
 
-/// Whether a GPU encoder opens on this machine (checked once: a short test
-/// encoder is opened and closed). `MVID_GPU_ENCODE=0` turns it off.
-fn gpu_encoder_works() -> bool {
+/// Whether a GPU encoder for `codec` opens on this machine (checked once per
+/// codec: a short test encoder is opened and closed). `MVID_GPU_ENCODE=0`
+/// turns GPU encoding off.
+fn gpu_encoder_works(codec: GpuCodec) -> bool {
     #[cfg(target_os = "windows")]
     {
-        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *WORKS.get_or_init(|| {
+        static WORKS: [std::sync::OnceLock<bool>; 2] =
+            [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+        let slot = match codec {
+            GpuCodec::H264 => 0,
+            GpuCodec::Av1 => 1,
+        };
+        *WORKS[slot].get_or_init(|| {
             if std::env::var("MVID_GPU_ENCODE").is_ok_and(|v| v == "0") {
                 return false;
             }
             // On its own thread: COM/Media Foundation must not touch the
             // caller's (tokio) thread state.
-            std::thread::spawn(|| {
-                match super::hw_encoder_win::H264Encoder::open(640, 360, 30, 1_000_000) {
+            std::thread::spawn(move || {
+                match super::hw_encoder_win::HwEncoder::open(codec, 640, 360, 30, 1_000_000) {
                     Ok(e) => {
-                        tracing::info!(encoder = %e.name, "GPU encoding available");
+                        tracing::info!(encoder = %e.name, ?codec, "GPU encoding available");
                         true
                     }
                     Err(e) => {
-                        tracing::info!(error = %e, "no GPU encoder; encoding on the CPU");
+                        tracing::info!(error = %e, ?codec, "no GPU encoder for this codec");
                         false
                     }
                 }
@@ -599,7 +610,10 @@ fn gpu_encoder_works() -> bool {
         })
     }
     #[cfg(not(target_os = "windows"))]
-    false
+    {
+        let _ = codec;
+        false
+    }
 }
 
 /// Sleep in small steps until `deadline` or until `stop` is set. Returns
