@@ -40,11 +40,6 @@ pub fn list_sources() -> Vec<SourceInfo> {
     out
 }
 
-fn wide(s: &[u16]) -> String {
-    let end = s.iter().position(|c| *c == 0).unwrap_or(s.len());
-    String::from_utf16_lossy(&s[..end])
-}
-
 // ---------------------------------------------------------------- monitors
 
 unsafe extern "system" fn monitor_cb(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
