@@ -1905,7 +1905,7 @@ impl Core {
         // GPU H.264 (Windows) when on and a hardware encoder opens.
         let gpu_encode = self.cfg.video.gpu_encode.then(|| GpuEncode {
             bitrate_bps: params.max_bitrate_bps().min(u64::from(u32::MAX)) as u32,
-            codec: self.cfg.video.gpu_codec,
+            codec: crate::settings::gpu_codec(&params.codecs),
         });
         let res = if self.test_pattern {
             let p = TestPattern::new(1280, 720, params.max_fps);

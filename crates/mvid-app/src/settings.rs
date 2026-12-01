@@ -133,8 +133,7 @@ impl Degradation {
 }
 
 /// The codec of GPU encoding (Windows hardware encoders).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum GpuCodec {
     /// Every GPU encoder has it; cheapest to decode.
     #[default]
@@ -144,13 +143,28 @@ pub enum GpuCodec {
     Av1,
 }
 
-impl GpuCodec {
-    pub const ALL: [GpuCodec; 2] = [GpuCodec::H264, GpuCodec::Av1];
+/// Which codec GPU encoding tries first for the codec list `prefs` (the
+/// other one is the fallback): AV1, unless H.264 is placed above it.
+///
+/// The list also drives libwebrtc's CPU encoding, whose AV1 (libaom) is far
+/// too slow for screen sharing, so the defaults keep VP9 first and AV1 is
+/// preferred here instead.
+pub fn gpu_codec(prefs: &[Codec]) -> GpuCodec {
+    let pos = |c: Codec| prefs.iter().position(|x| *x == c);
+    match (pos(Codec::Av1), pos(Codec::H264)) {
+        (Some(a), Some(h)) if h < a => GpuCodec::H264,
+        (None, Some(_)) => GpuCodec::H264,
+        _ => GpuCodec::Av1,
+    }
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            GpuCodec::H264 => "H.264 (every GPU, light to watch)",
-            GpuCodec::Av1 => "AV1 (sharper at the same bitrate, newer GPUs)",
+impl GpuCodec {
+    /// Whether `c` can be encoded on the GPU.
+    pub fn from_codec(c: Codec) -> Option<GpuCodec> {
+        match c {
+            Codec::H264 => Some(GpuCodec::H264),
+            Codec::Av1 => Some(GpuCodec::Av1),
+            _ => None,
         }
     }
 
@@ -345,12 +359,10 @@ pub struct VideoSettings {
     /// except Mumble and mvid; one app/window: only that app). Camera
     /// shares never carry computer audio. Applies from the next share.
     pub share_audio: bool,
-    /// Encode screen shares with the GPU's H.264 encoder where mvid has
-    /// one (Windows: Media Foundation). Applies from the next share.
+    /// Encode screen shares with the GPU's encoder where mvid has one
+    /// (Windows: Media Foundation; codec: [`gpu_codec`] of the screen's
+    /// codec list). Applies from the next share.
     pub gpu_encode: bool,
-    /// Which codec GPU encoding uses (falls back to H.264 when the GPU has
-    /// no encoder for it).
-    pub gpu_codec: GpuCodec,
 }
 
 impl Default for VideoSettings {
@@ -369,7 +381,6 @@ impl Default for VideoSettings {
             keep_screen_awake: true,
             share_audio: true,
             gpu_encode: true,
-            gpu_codec: GpuCodec::H264,
         }
     }
 }
@@ -405,7 +416,6 @@ struct RawVideoSettings {
     keep_screen_awake: bool,
     share_audio: bool,
     gpu_encode: bool,
-    gpu_codec: GpuCodec,
 }
 
 impl Default for RawVideoSettings {
@@ -419,7 +429,6 @@ impl Default for RawVideoSettings {
             keep_screen_awake: d.keep_screen_awake,
             share_audio: d.share_audio,
             gpu_encode: d.gpu_encode,
-            gpu_codec: d.gpu_codec,
         }
     }
 }
@@ -450,7 +459,6 @@ impl From<RawVideoSettings> for VideoSettings {
             keep_screen_awake: r.keep_screen_awake,
             share_audio: r.share_audio,
             gpu_encode: r.gpu_encode,
-            gpu_codec: r.gpu_codec,
         }
     }
 }
@@ -525,7 +533,6 @@ impl VideoSettings {
             keep_screen_awake: self.keep_screen_awake,
             share_audio: self.share_audio,
             gpu_encode: self.gpu_encode,
-            gpu_codec: self.gpu_codec,
             ..VideoSettings::default()
         };
         // Custom values start from Auto for the kept content.
@@ -669,6 +676,18 @@ pub struct CameraEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_codec_prefers_av1_unless_h264_is_above() {
+        use Codec::*;
+        assert_eq!(gpu_codec(&[Vp9, Vp8]), GpuCodec::Av1);
+        assert_eq!(gpu_codec(&[Av1, Vp9, Vp8, H264]), GpuCodec::Av1);
+        assert_eq!(gpu_codec(&[Vp9, Av1, H264]), GpuCodec::Av1);
+        assert_eq!(gpu_codec(&[Vp9, H264, Vp8, Av1]), GpuCodec::H264);
+        assert_eq!(gpu_codec(&[H264]), GpuCodec::H264);
+        assert_eq!(GpuCodec::from_codec(Vp9), None);
+        assert_eq!(GpuCodec::from_codec(Av1), Some(GpuCodec::Av1));
+    }
 
     #[test]
     fn presets_match_the_documented_table() {

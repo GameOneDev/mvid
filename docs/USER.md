@@ -182,10 +182,11 @@ right-click menu of a video). Changes apply at once and are saved.
   AMD or Intel hardware encoder) instead of the processor, which allows high
   frame rates at large sizes. Without a usable hardware encoder mvid encodes
   on the processor as before. Applies the next time you share.
-  **GPU codec**: **H.264** (default; every GPU, light for viewers) or **AV1**
-  (sharper at the same bitrate; needs an NVIDIA RTX 40, AMD RX 7000, Intel
-  Arc or newer GPU, otherwise H.264 is used; viewers decode AV1 on the
-  processor, which costs them more at very high frame rates).
+  It uses **AV1** when the GPU has an AV1 encoder (NVIDIA RTX 40, AMD RX
+  7000, Intel Arc or newer; sharper at the same bitrate), otherwise
+  **H.264**. Put H.264 above AV1 in the screen's codec list (**Advanced**,
+  marked **GPU**) to prefer it; viewers decode AV1 on the processor, which
+  costs them more at very high frame rates.
   `MVID_GPU_ENCODE=0` in mvid's environment turns it off;
   `MVID_SCREEN_CAPTURE=webrtc` forces the older screen capture.
 - **Which camera** to use (by name; **↻** looks again after plugging one in).
@@ -444,8 +445,7 @@ Useful keys:
   records that the "Help others watch this stream?" question was answered.
 - `[video]`: what the settings window edits (`screen_content`,
   `show_stats_all`, `keep_screen_awake` (default `true`), `share_audio`
-  (default `true`), `gpu_encode` (default `true`, Windows), `gpu_codec` (`"h264"` or `"av1"`,
-  default `"h264"`), and per stream `[video.screen]` / `[video.camera]` with
+  (default `true`), `gpu_encode` (default `true`, Windows), and per stream `[video.screen]` / `[video.camera]` with
   `quality = "auto" | "data_saver" | "balanced" | "best" | "custom"` and the
   `custom` values `max_height` (0 = as captured), `max_fps`,
   `max_bitrate_kbps`, `codecs`, `degradation`, `simulcast`). Older files with

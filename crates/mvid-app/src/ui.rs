@@ -1124,27 +1124,16 @@ impl MvidUi {
                     ui.add_space(2.0);
                     ui.checkbox(&mut v.gpu_encode, "Encode my screen on the graphics card")
                         .on_hover_text(
-                            "H.264 on the GPU (NVIDIA, AMD or Intel) instead of the processor: \
-                             higher frame rates with less CPU. Falls back to the processor when \
-                             no hardware encoder is found. Applies from the next share.",
+                            "AV1 or H.264 on the GPU (NVIDIA, AMD or Intel) instead of the \
+                             processor: higher frame rates with less CPU. Falls back to the \
+                             processor when no hardware encoder is found. Applies from the next \
+                             share.",
                         );
-                    ui.add_enabled_ui(v.gpu_encode, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("GPU codec");
-                            egui::ComboBox::from_id_salt("gpu-codec")
-                                .selected_text(v.gpu_codec.label())
-                                .show_ui(ui, |ui| {
-                                    for c in crate::settings::GpuCodec::ALL {
-                                        ui.selectable_value(&mut v.gpu_codec, c, c.label());
-                                    }
-                                });
-                        });
-                    });
                     hint(
                         ui,
-                        "AV1 needs an NVIDIA RTX 40, AMD RX 7000, Intel Arc or newer GPU (else \
-                         H.264 is used). Viewers decode AV1 on the processor, which costs them \
-                         more at very high frame rates.",
+                        "Uses AV1 when the GPU can (NVIDIA RTX 40, AMD RX 7000, Intel Arc or \
+                         newer), else H.264; put H.264 above AV1 in the screen's codec list \
+                         (Advanced) to prefer it. Viewers decode AV1 on the processor.",
                     );
                 }
             }
@@ -1945,6 +1934,8 @@ fn advanced_stream(
     encodable: &[Codec],
 ) -> bool {
     let before = p.clone();
+    // Windows screen shares can encode AV1/H.264 on the GPU.
+    let gpu_list = cfg!(target_os = "windows") && kind == StreamKind::Screen;
     egui::Grid::new(("advanced", kind.as_str()))
         .num_columns(2)
         .spacing([12.0, 4.0])
@@ -1993,6 +1984,14 @@ fn advanced_stream(
                 for (i, c) in order.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.monospace(format!("{}. {}", i + 1, c.label()));
+                        if gpu_list && crate::settings::GpuCodec::from_codec(*c).is_some() {
+                            ui.label(RichText::new("GPU").small().color(Color32::LIGHT_GREEN))
+                                .on_hover_text(
+                                    "Can be encoded on the graphics card (Settings: Encode my \
+                                     screen on the graphics card). It then uses AV1, or H.264 \
+                                     when it is above AV1 here or the GPU has no AV1 encoder.",
+                                );
+                        }
                         if ui
                             .add_enabled(i > 0, egui::Button::new("⏶").small())
                             .clicked()
