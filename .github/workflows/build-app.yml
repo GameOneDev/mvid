@@ -1,20 +1,7 @@
 name: Build app (test)
 
-# Manual test build of the mvid-app companion: tick the platforms to build.
-# The jobs mirror the app jobs in release.yml, but without the cargo-about
-# license report (THIRD_PARTY_LICENSES.html is left out of the packages),
-# without macOS signing/notarization (the app is ad-hoc signed) and without
-# creating a tag or release. Artifacts are only uploaded to the workflow run.
-#
-# Caches (GitHub caches are shared by every workflow of the repository; a run
-# can restore those saved on its own branch and on main):
-#   - The prebuilt libwebrtc zip uses the same key as ci.yml's `workspace`
-#     job, so Linux/Windows runs reuse what CI saved on main (and vice versa).
-#     macOS needs both the arm64 and x64 zips, so it has a key of its own.
-#   - Compiled crates (Swatinem/rust-cache, key `app-release`): release-profile
-#     builds, separate from CI's debug caches.
-# Like ci.yml, only runs on main save caches (repository cache storage is
-# limited); runs on other branches restore main's.
+# Manual test build of mvid-app: no license report, no signing, no release.
+# libwebrtc cache key is shared with ci.yml; only main saves caches.
 
 on:
   workflow_dispatch:
@@ -43,10 +30,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   MVID_INSTALL_URL: https://github.com/${{ github.repository }}/releases/latest
-  # Must match the LLVM that livekit/rust-sdks' CI installs (webrtc-sys needs
-  # clang >= 21 on Linux).
+  # Must match ci.yml / release.yml.
   LLVM_VERSION: "21.1.8"
-  # Test builds: a missing notice (crate license report) is only a warning.
   MVID_STRICT_NOTICES: "0"
 
 jobs:
@@ -55,7 +40,6 @@ jobs:
     if: inputs.macos
     runs-on: macos-15
     env:
-      # Same value scripts/bundle-macos-app.sh uses (ScreenCaptureKit).
       MACOSX_DEPLOYMENT_TARGET: "12.3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -79,9 +63,7 @@ jobs:
           key: libwebrtc-macOS-universal-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             libwebrtc-macOS-universal-
-      # Both slices; not exported as LK_CUSTOM_WEBRTC (one directory cannot
-      # serve two targets): bundle-macos-app.sh --build finds each one in
-      # the fetch cache and passes it per target.
+      # Not exported as LK_CUSTOM_WEBRTC: bundle-macos-app.sh picks one per target.
       - name: Fetch prebuilt libwebrtc (arm64 + x64)
         run: |
           GITHUB_ENV= bash scripts/fetch-libwebrtc.sh --target aarch64-apple-darwin
@@ -92,8 +74,6 @@ jobs:
         with:
           path: ~/.cache/mvid/libwebrtc/zips
           key: ${{ steps.libwebrtc-cache.outputs.cache-primary-key }}
-      # Builds both targets with their cached libwebrtc, lipos, ad-hoc signs
-      # (not notarized).
       - name: build + bundle
         env:
           MVID_SIGN_IDENTITY: ""
