@@ -27,11 +27,11 @@ use std::time::{Duration, Instant};
 
 use ::windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use ::windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
@@ -58,6 +58,34 @@ use crate::settings::GpuCodec;
 
 /// How long [`HwEncoder::encode`] waits for the frame it just fed.
 const OUTPUT_WAIT: Duration = Duration::from_millis(40);
+/// How often the encoder logs its throughput.
+const REPORT_EVERY: Duration = Duration::from_secs(5);
+/// From this frame rate on, ask the encoder for its fastest preset: at
+/// 120+ fps a frame arrives every 8 ms or less, and a frame that arrives
+/// while the GPU is still encoding the last one is skipped.
+const FAST_PRESET_FPS: u32 = 90;
+
+/// Throughput counters (logged every [`REPORT_EVERY`]).
+struct Report {
+    since: Instant,
+    offered: u64,
+    skipped: u64,
+    encoded: u64,
+    latency: Duration,
+}
+
+impl Report {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            offered: 0,
+            skipped: 0,
+            encoded: 0,
+            latency: Duration::ZERO,
+        }
+    }
+}
+
 /// A keyframe at least this often, so a lost one heals without a request.
 const KEYFRAME_EVERY_S: u32 = 10;
 
@@ -129,6 +157,10 @@ pub struct HwEncoder {
     need_input: u32,
     force_key: bool,
     sequence_header: Vec<u8>,
+    /// When each frame still being encoded was fed (oldest first).
+    fed_at: std::collections::VecDeque<Instant>,
+    /// Counters since the last [`REPORT_EVERY`] log line.
+    report: Report,
     pub name: String,
     /// D3D11 mode: the device manager the MFT reads textures through.
     _manager: Option<IMFDXGIDeviceManager>,
@@ -328,6 +360,8 @@ impl HwEncoder {
             need_input: 0,
             force_key: true,
             sequence_header: p.sequence_header,
+            fed_at: Default::default(),
+            report: Report::new(),
             name,
             _manager: None,
             _mf: mf,
@@ -389,6 +423,11 @@ impl HwEncoder {
                     &CODECAPI_AVEncMPVGOPSize,
                     VARIANT::from(fps.max(1) * KEYFRAME_EVERY_S),
                 );
+                if fps >= FAST_PRESET_FPS {
+                    // 0 = fastest; costs a little quality per bit, keeps up
+                    // with high frame rates (the default is a mid preset).
+                    set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
+                }
             }
 
             let out: IMFMediaType = MFCreateMediaType()?;
@@ -519,8 +558,11 @@ impl HwEncoder {
     ) -> Result<Vec<AccessUnit>, String> {
         let mut out = Vec::new();
         self.pump(&mut out).map_err(|e| e.to_string())?;
+        self.report_throughput();
+        self.report.offered += 1;
         if self.need_input == 0 {
             // The GPU is still busy with earlier frames: skip this one.
+            self.report.skipped += 1;
             return Ok(out);
         }
         let sample = make(self).map_err(|e| e.to_string())?;
@@ -537,6 +579,11 @@ impl HwEncoder {
         }
         self.force_key = false;
         self.need_input -= 1;
+        self.fed_at.push_back(Instant::now());
+        if self.fed_at.len() > 64 {
+            // An encoder that drops frames without output: keep it bounded.
+            self.fed_at.pop_front();
+        }
         if !wait {
             self.pump(&mut out).map_err(|e| e.to_string())?;
             return Ok(out);
@@ -550,6 +597,33 @@ impl HwEncoder {
             }
         }
         Ok(out)
+    }
+
+    /// Log frames offered, skipped (GPU still busy) and the average encode
+    /// time every [`REPORT_EVERY`]: the limit WebRTC's "limited by" cannot
+    /// see.
+    fn report_throughput(&mut self) {
+        let r = &self.report;
+        let secs = r.since.elapsed().as_secs_f64();
+        if secs < REPORT_EVERY.as_secs_f64() {
+            return;
+        }
+        let avg_ms = if r.encoded > 0 {
+            r.latency.as_secs_f64() * 1000.0 / r.encoded as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            codec = ?self.kind,
+            width = self.width,
+            height = self.height,
+            offered_fps = format!("{:.0}", r.offered as f64 / secs),
+            encoded_fps = format!("{:.0}", r.encoded as f64 / secs),
+            skipped_busy = r.skipped,
+            avg_encode_ms = format!("{avg_ms:.1}"),
+            "GPU encoder throughput"
+        );
+        self.report = Report::new();
     }
 
     /// Handle every queued encoder event without blocking.
@@ -633,6 +707,10 @@ impl HwEncoder {
                 let mut with = self.sequence_header.clone();
                 with.extend_from_slice(&data);
                 data = with;
+            }
+            if let Some(t) = self.fed_at.pop_front() {
+                self.report.encoded += 1;
+                self.report.latency += t.elapsed();
             }
             out.push(AccessUnit {
                 data,
