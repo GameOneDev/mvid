@@ -323,6 +323,39 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+        set_gpu_priority(None);
+    }
+}
+
+/// With a device: let the GPU scheduler prefer this process (the "high"
+/// class needs no admin rights; "realtime" would) and this device's work, so
+/// a game keeping the GPU busy does not starve capture, conversion and
+/// encoding. `None`: back to normal when the share ends. Failures only log.
+fn set_gpu_priority(device: Option<&ID3D11Device>) {
+    use ::windows::Wdk::Graphics::Direct3D::{
+        D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
+        D3DKMTSetProcessSchedulingPriorityClass,
+    };
+    use ::windows::Win32::System::Threading::GetCurrentProcess;
+    let class = if device.is_some() {
+        D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH
+    } else {
+        D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL
+    };
+    // SAFETY: plain scheduler calls on our own process and device.
+    unsafe {
+        let process = D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class);
+        let thread = device.map(|d| {
+            d.cast::<IDXGIDevice>()
+                .and_then(|x| x.SetGPUThreadPriority(7))
+                .is_ok()
+        });
+        tracing::info!(
+            high = device.is_some(),
+            process_class_set = process.is_ok(),
+            device_priority_set = ?thread,
+            "GPU scheduling priority for screen sharing"
+        );
     }
 }
 
@@ -363,6 +396,7 @@ impl Pipeline {
             // The encoder MFT uses the device from its own threads.
             let mt: ID3D11Multithread = device.cast()?;
             let _ = mt.SetMultithreadProtected(true);
+            set_gpu_priority(Some(&device));
             let video: ID3D11VideoDevice = device.cast()?;
             let vctx: ID3D11VideoContext = ctx.cast()?;
 

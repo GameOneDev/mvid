@@ -73,6 +73,8 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Com",
     # GUI build attaching to a parent terminal (src/main.rs).
     "Win32_System_Console",
+    # GPU scheduling priority while screen sharing (media/gpu_screen_win.rs).
+    "Wdk_Graphics_Direct3D",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_System_Threading",
