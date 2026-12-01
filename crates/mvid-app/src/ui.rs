@@ -2328,6 +2328,106 @@ impl MvidUi {
     }
 }
 
+/// Holds UI frames to the refresh rate of the monitor the window is on
+/// (Windows). egui repaints on every mouse event, and vsync normally keeps
+/// that to one frame per refresh; but a window on a monitor wired to another
+/// GPU than the one drawing it (a second monitor on the integrated GPU) is
+/// presented through a cross-adapter copy that does not wait for vsync, so a
+/// 1000–8000 Hz mouse drew thousands of frames a second. On a maximized
+/// window that backed up the copies until the window froze for seconds.
+mod pacer {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct State {
+        /// When the previous frame started.
+        last: Option<Instant>,
+        /// One refresh of the window's monitor; zero when unknown (no cap).
+        period: Duration,
+        checked: Option<Instant>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        last: None,
+        period: Duration::ZERO,
+        checked: None,
+    });
+
+    /// Re-reads the refresh rate this often (window moved to another
+    /// monitor, display mode changed).
+    const RECHECK: Duration = Duration::from_secs(1);
+    /// Wait for a little less than a refresh, so frames vsync already paces
+    /// (timing jitter included) never wait here.
+    const SLACK: Duration = Duration::from_micros(1500);
+
+    /// Called at the start of every frame: sleeps until a refresh period
+    /// after the previous frame started.
+    pub fn wait(frame: &eframe::Frame) {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if s.checked.is_none_or(|t| now - t >= RECHECK) {
+            s.checked = Some(now);
+            s.period = refresh_hz(frame)
+                .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)))
+                .unwrap_or(Duration::ZERO);
+        }
+        if let Some(last) = s.last {
+            let due = last + s.period.saturating_sub(SLACK);
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        s.last = Some(Instant::now());
+    }
+
+    #[cfg(windows)]
+    fn refresh_hz(frame: &eframe::Frame) -> Option<u32> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+        };
+        use windows::core::PCWSTR;
+
+        let RawWindowHandle::Win32(h) = frame.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = HWND(h.hwnd.get() as *mut _);
+        // SAFETY: documented monitor queries on our own live window, with
+        // correctly sized structures whose size fields are filled in.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(monitor, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+                return None;
+            }
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(
+                PCWSTR(mi.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+            .as_bool()
+            {
+                return None;
+            }
+            // 0 and 1 mean "hardware default".
+            (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+        }
+    }
+
+    /// Elsewhere vsync paces the window; no extra cap.
+    #[cfg(not(windows))]
+    fn refresh_hz(_frame: &eframe::Frame) -> Option<u32> {
+        None
+    }
+}
+
 /// Finds out where the window hangs when it stops responding: the UI marks
 /// what it is doing; a thread logs a warning once it is stuck for
 /// [`STALL`](watchdog::STALL), naming the step, or, when the UI code finished
@@ -2467,7 +2567,8 @@ mod watchdog {
 }
 
 impl eframe::App for MvidUi {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        pacer::wait(frame);
         self.logic_pass(ctx);
     }
 

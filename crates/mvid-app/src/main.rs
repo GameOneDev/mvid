@@ -225,13 +225,7 @@ fn main() -> ExitCode {
             .with_title("mvid")
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([480.0, 320.0]),
-        // Two queued frames instead of eframe's low-latency one: with only
-        // one, a frame whose GPU work runs late (video uploads and YUV
-        // conversion, large in a fullscreen window) misses vsync and the
-        // window drops to half rate in bursts.
-        wgpu_options: eframe::NativeOptions::default()
-            .wgpu_options
-            .with_surface_config(eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let shared = handle.shared.clone();
@@ -302,4 +296,53 @@ fn update_options() -> mvid_app::update::UpdateOptions {
 /// dropping the runtime would wait for it.
 fn finish(rt: tokio::runtime::Runtime) {
     rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// Window renderer setup. Two queued frames instead of eframe's low-latency
+/// one: with only one, a frame whose GPU work runs late (video uploads and
+/// YUV conversion, large in a fullscreen window) misses vsync and the window
+/// drops to half rate in bursts.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuSetup};
+    let mut options = eframe::NativeOptions::default()
+        .wgpu_options
+        .with_surface_config(SurfaceConfig::HIGH_THROUGHPUT);
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.native_adapter_selector = Some(std::sync::Arc::new(pick_adapter));
+    }
+    options
+}
+
+/// The window's GPU: the most capable kind (discrete, then integrated, ...),
+/// and on that DirectX 12 before Vulkan. wgpu alone takes Vulkan first, and
+/// on Windows a Vulkan window shown on a monitor wired to another GPU (the
+/// integrated one) stuttered and froze when maximized; DXGI handles that
+/// case. `WGPU_BACKEND=vulkan` (or `dx12`, `gl`) still restricts the choice.
+fn pick_adapter(
+    adapters: &[eframe::egui_wgpu::wgpu::Adapter],
+    surface: Option<&eframe::egui_wgpu::wgpu::Surface<'_>>,
+) -> Result<eframe::egui_wgpu::wgpu::Adapter, String> {
+    use eframe::egui_wgpu::wgpu::{Backend, DeviceType};
+    let rank = |a: &&eframe::egui_wgpu::wgpu::Adapter| {
+        let info = a.get_info();
+        let kind = match info.device_type {
+            DeviceType::DiscreteGpu => 0,
+            DeviceType::IntegratedGpu => 1,
+            DeviceType::Other => 2,
+            DeviceType::VirtualGpu => 3,
+            DeviceType::Cpu => 4,
+        };
+        let backend = match info.backend {
+            Backend::Dx12 | Backend::Metal => 0,
+            Backend::Vulkan => 1,
+            _ => 2,
+        };
+        (kind, backend)
+    };
+    adapters
+        .iter()
+        .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+        .min_by_key(rank)
+        .cloned()
+        .ok_or_else(|| format!("no GPU can draw this window ({} found)", adapters.len()))
 }

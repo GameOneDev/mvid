@@ -61,6 +61,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 block2 = "0.6.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# The window's HWND, to pace UI frames to its monitor (ui.rs, `pacer`).
+raw-window-handle = "0.6.2"
 nokhwa = { version = "0.10", optional = true, features = ["input-msmf"] }
 # Screen-share audio: WASAPI process loopback capture
 # (media/audio_capture/windows.rs) and shared-mode render for viewers
