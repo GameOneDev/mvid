@@ -1,5 +1,12 @@
 //! mvid-app entry point.
 
+// Windows release builds are GUI programs: no console window opens when the
+// app is started from the Start menu, a shortcut or a mvid:// link (the
+// Mumble plugin already starts it without one). Started from a terminal,
+// it attaches to that terminal for its log ([`attach_parent_console`]).
+// Debug builds (tests, development) stay console programs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -10,7 +17,28 @@ use mvid_app::single_instance::{self, Instance};
 use mvid_proto::launch::LaunchTarget;
 use tokio::sync::mpsc;
 
+/// Windows GUI build started from a terminal: write the log (and `--help`,
+/// `--version`) to that terminal. Output that already goes somewhere (a pipe
+/// or file the parent set up, as in tests and the plugin) is left alone.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: plain queries; attaching fails harmlessly without a parent
+    // console (started from Explorer, a shortcut or the plugin).
+    unsafe {
+        let has_output =
+            GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+        if !has_output {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console();
     let argv: Vec<String> = std::env::args().collect();
     let args = AppArgs::parse(argv.clone());
     if args.help {

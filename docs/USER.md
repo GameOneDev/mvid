@@ -250,7 +250,9 @@ again); **Reset quality settings to defaults** puts both streams back to
 Auto and keeps the text/motion choice, the stats switch and "keep screen
 awake". Also there: stats on
 all videos, the STUN/TURN servers for direct connections, and the log level
-(`RUST_LOG`, if set, wins).
+(`RUST_LOG`, if set, wins). The app writes its log to the terminal it was started from;
+on Windows it opens no console window of its own, so to read the log start
+`mvid-app.exe` from Command Prompt or PowerShell.
 
 These are upper limits, not fixed values: WebRTC adapts the bitrate to your
 connection all the time (variable bitrate) and lowers resolution or frame
