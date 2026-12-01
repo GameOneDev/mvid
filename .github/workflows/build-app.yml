@@ -5,6 +5,16 @@ name: Build app (test)
 # license report (THIRD_PARTY_LICENSES.html is left out of the packages),
 # without macOS signing/notarization (the app is ad-hoc signed) and without
 # creating a tag or release. Artifacts are only uploaded to the workflow run.
+#
+# Caches (GitHub caches are shared by every workflow of the repository; a run
+# can restore those saved on its own branch and on main):
+#   - The prebuilt libwebrtc zip uses the same key as ci.yml's `workspace`
+#     job, so Linux/Windows runs reuse what CI saved on main (and vice versa).
+#     macOS needs both the arm64 and x64 zips, so it has a key of its own.
+#   - Compiled crates (Swatinem/rust-cache, key `app-release`): release-profile
+#     builds, separate from CI's debug caches.
+# Like ci.yml, only runs on main save caches (repository cache storage is
+# limited); runs on other branches restore main's.
 
 on:
   workflow_dispatch:
@@ -57,15 +67,37 @@ jobs:
         run: |
           . scripts/lib.sh
           echo "VERSION=$(workspace_version)" >> "$GITHUB_ENV"
-      - name: build (arm64 + x86_64)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: app-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore prebuilt libwebrtc
+        id: libwebrtc-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-macOS-universal-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-macOS-universal-
+      # Both slices; not exported as LK_CUSTOM_WEBRTC (one directory cannot
+      # serve two targets): bundle-macos-app.sh --build finds each one in
+      # the fetch cache and passes it per target.
+      - name: Fetch prebuilt libwebrtc (arm64 + x64)
         run: |
-          cargo build --locked --release -p mvid-app --target aarch64-apple-darwin
-          cargo build --locked --release -p mvid-app --target x86_64-apple-darwin
-      # Ad-hoc signed, not notarized. No --build: lipos the two builds above.
-      - name: bundle
+          GITHUB_ENV= bash scripts/fetch-libwebrtc.sh --target aarch64-apple-darwin
+          GITHUB_ENV= bash scripts/fetch-libwebrtc.sh --target x86_64-apple-darwin
+      - name: Save prebuilt libwebrtc
+        if: github.ref == 'refs/heads/main' && steps.libwebrtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: ${{ steps.libwebrtc-cache.outputs.cache-primary-key }}
+      # Builds both targets with their cached libwebrtc, lipos, ad-hoc signs
+      # (not notarized).
+      - name: build + bundle
         env:
           MVID_SIGN_IDENTITY: ""
-        run: bash scripts/bundle-macos-app.sh
+        run: bash scripts/bundle-macos-app.sh --build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: app-macos
@@ -87,6 +119,27 @@ jobs:
           . scripts/lib.sh
           echo "VERSION=$(workspace_version)" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: app-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore prebuilt libwebrtc
+        id: libwebrtc-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-${{ runner.os }}-${{ runner.arch }}-
+      - name: Fetch prebuilt libwebrtc (sets LK_CUSTOM_WEBRTC)
+        shell: bash
+        run: bash scripts/fetch-libwebrtc.sh
+      - name: Save prebuilt libwebrtc
+        if: github.ref == 'refs/heads/main' && steps.libwebrtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: ${{ steps.libwebrtc-cache.outputs.cache-primary-key }}
       - name: build
         run: cargo build --locked --release -p mvid-app
       - name: stage notices
@@ -147,6 +200,27 @@ jobs:
           echo "CC=$root/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=$root/bin/clang++" >> "$GITHUB_ENV"
           echo "$root/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: app-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore prebuilt libwebrtc
+        id: libwebrtc-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-${{ runner.os }}-${{ runner.arch }}-
+      - name: Fetch prebuilt libwebrtc (sets LK_CUSTOM_WEBRTC)
+        shell: bash
+        run: bash scripts/fetch-libwebrtc.sh
+      - name: Save prebuilt libwebrtc
+        if: github.ref == 'refs/heads/main' && steps.libwebrtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: ${{ steps.libwebrtc-cache.outputs.cache-primary-key }}
       - name: build
         run: cargo build --locked --release -p mvid-app
       - name: tarball
