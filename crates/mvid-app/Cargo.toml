@@ -94,6 +94,9 @@ windows = { version = "0.62.2", features = [
     # GPU H.264 encoding (media/hw_encoder_win.rs).
     "Win32_Media_MediaFoundation",
     "Win32_System_Ole",
+    # Screen/window picker (media/capture_sources_win.rs).
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_Xps",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

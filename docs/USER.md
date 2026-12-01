@@ -38,7 +38,7 @@ Silicon and Intel, including the Intel build of Mumble running under Rosetta).
 | OS | Install |
 |---|---|
 | macOS 12.3+ | Open `mvid-<version>-macos.zip` and move **mvid.app** to **Applications** (or `~/Applications`). |
-| Windows 10/11 | Run `mvid-app-<version>-setup.exe` (no admin rights needed), or unpack the portable zip. Screen sharing captures the primary screen only. |
+| Windows 10/11 | Run `mvid-app-<version>-setup.exe` (no admin rights needed), or unpack the portable zip. **Share screen** opens mvid's picker: any screen or one window, with previews. |
 | Linux | Unpack `mvid-app-<version>-linux-x86_64.tar.gz` and put `mvid-app` on your `PATH`, e.g. `~/.local/bin/mvid-app` (that is where "start with Mumble" looks). Needs glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 or later); otherwise build from source. |
 
 **How the app finds Mumble.** While Mumble runs with the plugin enabled, the
@@ -124,8 +124,9 @@ share. That is normal.
   - sharing a **whole screen**: everything your computer plays, **except
     Mumble** (nobody hears their own voice back) **and mvid itself** (the
     streams you watch are not sent back);
-  - sharing **one window or app** (macOS 15.2 or later): only that app's
-    sound;
+  - sharing **one window or app** (macOS 15.2 or later, or Windows with
+    mvid's picker): only that app's sound (on Windows: the window's program
+    and the processes it started);
   - a **camera** never carries computer audio.
   The roster and the video tile show 🔊 next to a screen share that has
   audio. If sound cannot be shared (older system, permission blocked, an
@@ -396,9 +397,10 @@ pass it on to further viewers, like a small tree rooted at the sharer:
   Server mode can fall back to TCP or TURN if the admin set that up.
 - **Computer audio** needs macOS 14.2 or later (one window's or app's sound:
   macOS 15.2 or later), Windows 11 or Windows 10 build 20348 or later, or on
-  Linux PulseAudio or PipeWire (with pipewire-pulse). On Windows and Linux
-  mvid always shares a whole screen, so the whole computer's sound (minus
-  Mumble and mvid) goes with it.
+  Linux PulseAudio or PipeWire (with pipewire-pulse). On Linux mvid always
+  shares a whole screen, so the whole computer's sound (minus Mumble and
+  mvid) goes with it. On Windows, sharing one window shares only its
+  program's sound; closing that window ends the share.
 - **Safari windows (macOS):** Safari plays its sound from a separate system
   process, so sharing only a Safari window shares no sound. Share the whole
   screen instead.

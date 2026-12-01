@@ -12,7 +12,8 @@
 //!   -> access units to the pre-encoded libwebrtc source
 //! ```
 //!
-//! Only the local preview leaves the GPU: about every 100 ms one NV12 frame
+//! Captures the main screen, another monitor or one window
+//! (`capture_source`). Only the local preview leaves the GPU: about every 100 ms one NV12 frame
 //! is copied back. Used for pre-encoded screen sources (GPU encoding on);
 //! any failure while opening returns `Err` and the caller falls back to the
 //! CPU paths (`screen_wgc` / libwebrtc capture + `FrameOut` encoding).
@@ -61,11 +62,11 @@ use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUnin
 use ::windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
-use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use ::windows::core::{Interface, PCSTR, s};
 
+use super::capture_source::ScreenSource;
 use super::hw_encoder_win::H264Encoder;
-use super::screen_wgc::{ColorInfo, primary_monitor};
+use super::screen_wgc::{ColorInfo, WINDOW_CLOSED, capture_item, source_gone};
 use super::source::{ErrorFn, FrameOut, sleep_until};
 
 /// NV12 textures the encoder reads, reused round robin (encoding is
@@ -332,7 +333,12 @@ fn pixel_format(hdr: bool) -> DirectXPixelFormat {
 }
 
 impl Pipeline {
-    fn open(color: ColorInfo, include_cursor: bool, fps: u32) -> WinResult<Self> {
+    fn open(
+        source: Option<ScreenSource>,
+        color: ColorInfo,
+        include_cursor: bool,
+        fps: u32,
+    ) -> WinResult<Self> {
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(err("Windows Graphics Capture unsupported"));
         }
@@ -360,9 +366,7 @@ impl Pipeline {
 
             let dxgi: IDXGIDevice = device.cast()?;
             let rt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            let interop =
-                ::windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            let item: GraphicsCaptureItem = interop.CreateForMonitor(primary_monitor())?;
+            let item: GraphicsCaptureItem = capture_item(source)?;
             let pool_size = item.Size()?;
             let hdr = color.advanced;
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -646,6 +650,7 @@ pub(super) fn allow_full_rate(session: &GraphicsCaptureSession) {
 /// Run the GPU screen pipeline until `stop`. `Err` before the first frame
 /// is encoded means it could not open: the caller falls back.
 pub fn run(
+    source: Option<ScreenSource>,
     color: ColorInfo,
     include_cursor: bool,
     fps: u32,
@@ -655,7 +660,7 @@ pub fn run(
 ) -> Result<(), String> {
     // SAFETY: balanced by ComGuard (declared first: dropped last).
     let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
-    let mut p = Pipeline::open(color, include_cursor, fps).map_err(|e| e.to_string())?;
+    let mut p = Pipeline::open(source, color, include_cursor, fps).map_err(|e| e.to_string())?;
     {
         let (w, h) = (
             p.pool_size.Width.max(2) as u32,
@@ -681,9 +686,17 @@ pub fn run(
     let mut frames = 0u64;
     let mut next = Instant::now();
     let mut bitrate = out.gpu_start_bitrate();
+    let mut checked = Instant::now();
     loop {
         if !sleep_until(next, &stop) {
             break;
+        }
+        if checked.elapsed() >= Duration::from_secs(1) {
+            checked = Instant::now();
+            if source_gone(source) {
+                on_error(WINDOW_CLOSED.into());
+                break;
+            }
         }
         next += out.interval(fps);
         let now = Instant::now();

@@ -96,7 +96,10 @@ const RELAY_REPLY_PER_SEC: f64 = 2.0;
 /// Commands from the UI (or a signal handler).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
+    /// Share the main screen (or, on macOS, what the system picker offers).
     StartScreen,
+    /// Share a monitor or window chosen in mvid's picker (Windows).
+    StartScreenSource(crate::media::capture_source::ScreenChoice),
     StartCamera,
     Stop(StreamKind),
     Watch {
@@ -1313,6 +1316,7 @@ impl Core {
     fn on_ui(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::StartScreen => self.start_screen(),
+            UiCommand::StartScreenSource(c) => self.start_screen_with(Some(c)),
             UiCommand::StartCamera => self.start_camera(),
             UiCommand::Stop(kind) => self.stop_local(kind),
             UiCommand::Watch { session, kind } => {
@@ -1878,6 +1882,11 @@ impl Core {
     }
 
     fn start_screen(&mut self) {
+        self.start_screen_with(None);
+    }
+
+    /// Share `choice` (`None`: the main screen / system picker).
+    fn start_screen_with(&mut self, choice: Option<crate::media::capture_source::ScreenChoice>) {
         if self.local.contains_key(&StreamKind::Screen) {
             return;
         }
@@ -1886,7 +1895,7 @@ impl Core {
         let id = self.local_id;
         // Before the video capture: on macOS the audio side has to watch the
         // picker before it opens.
-        let audio = self.start_screen_audio(id);
+        let audio = self.start_screen_audio(id, choice.as_ref().map(|c| c.audio_selection()));
         let on_live = self.live_fn(StreamKind::Screen, id);
         let params = self.cfg.video.effective(StreamKind::Screen);
         let limits = self.limit(StreamKind::Screen, &params);
@@ -1916,6 +1925,7 @@ impl Core {
         } else {
             start_screen_capture(
                 &params,
+                choice.as_ref(),
                 is_screencast,
                 gpu_encode,
                 limits,
@@ -1944,7 +1954,11 @@ impl Core {
 
     /// Computer audio for the screen share `id`, when wanted: the setting
     /// (not with the test pattern, which is no real screen) or `--test-tone`.
-    fn start_screen_audio(&mut self, id: u64) -> Option<ScreenAudio> {
+    fn start_screen_audio(
+        &mut self,
+        id: u64,
+        selection: Option<crate::media::audio_capture::ShareSelection>,
+    ) -> Option<ScreenAudio> {
         let wanted = self.test_tone || (self.cfg.video.share_audio && !self.test_pattern);
         if !wanted {
             return None;
@@ -1955,6 +1969,7 @@ impl Core {
             ScreenAudioOptions {
                 mumble_pid: self.mumble_pid,
                 test_tone: self.test_tone,
+                selection,
             },
             Arc::new(move |st| {
                 let _ = tx.send((id, st));
@@ -3351,8 +3366,10 @@ impl Core {
 /// Start the real screen capture. Frames are scaled to the height cap; the
 /// declared size (which LiveKit sizes layers from) is 16:9 at the cap.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn start_screen_capture(
     params: &StreamParams,
+    choice: Option<&crate::media::capture_source::ScreenChoice>,
     is_screencast: bool,
     gpu_encode: Option<GpuEncode>,
     limits: Arc<CaptureLimits>,
@@ -3364,12 +3381,13 @@ fn start_screen_capture(
     let cap = ScreenCapture {
         fps: params.max_fps,
         include_cursor: true,
+        source: choice.map(|c| c.source),
     };
     let (width, height) = declared_size(params.max_height, 1080);
     LocalVideo::start_with(
         SourceOptions {
             kind: StreamKind::Screen,
-            label: "Screen",
+            label: choice.map_or("Screen", |c| c.title.as_str()),
             resolution: VideoResolution { width, height },
             is_screencast,
             limits: Some(limits),
@@ -3382,8 +3400,10 @@ fn start_screen_capture(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[allow(clippy::too_many_arguments)]
 fn start_screen_capture(
     _params: &StreamParams,
+    _choice: Option<&crate::media::capture_source::ScreenChoice>,
     _is_screencast: bool,
     _gpu_encode: Option<GpuEncode>,
     _limits: Arc<CaptureLimits>,

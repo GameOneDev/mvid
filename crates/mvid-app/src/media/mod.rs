@@ -8,6 +8,9 @@
 pub mod audio;
 pub mod audio_capture;
 pub mod audio_playback;
+pub mod capture_source;
+#[cfg(target_os = "windows")]
+mod capture_sources_win;
 pub mod relay;
 pub mod source;
 pub mod test_pattern;

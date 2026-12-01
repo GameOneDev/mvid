@@ -157,6 +157,7 @@ async fn sfu_carries_stereo_screen_audio() {
         ScreenAudioOptions {
             mumble_pid: None,
             test_tone: true,
+            selection: None,
         },
         Arc::new(|_| {}),
     )
@@ -283,6 +284,7 @@ async fn late_viewer_watching_on_join_gets_screen_audio() {
         ScreenAudioOptions {
             mumble_pid: None,
             test_tone: true,
+            selection: None,
         },
         Arc::new(|_| {}),
     )

@@ -1718,6 +1718,7 @@ mod tests {
             ScreenAudioOptions {
                 mumble_pid: Some(ap),
                 test_tone: false,
+                selection: None,
             },
             Arc::new(move |s| st.lock().unwrap().push(s)),
         )
@@ -1748,6 +1749,7 @@ mod tests {
             ScreenAudioOptions {
                 mumble_pid: Some(parent),
                 test_tone: false,
+                selection: None,
             },
             Arc::new(move |s| st.lock().unwrap().push(s)),
         )

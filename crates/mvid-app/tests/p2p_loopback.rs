@@ -304,6 +304,7 @@ async fn p2p_loopback_carries_stereo_screen_audio() {
         ScreenAudioOptions {
             mumble_pid: None,
             test_tone: true,
+            selection: None,
         },
         Arc::new(|_| {}),
     )
@@ -439,6 +440,7 @@ async fn p2p_rewatch_keeps_screen_audio() {
         ScreenAudioOptions {
             mumble_pid: None,
             test_tone: true,
+            selection: None,
         },
         Arc::new(|_| {}),
     )

@@ -10,10 +10,11 @@
 //! HDR content clips, then the sRGB curve. The BGRA result goes through the
 //! same [`bgra_to_i420`] path as libwebrtc frames.
 //!
-//! Only used when [`wanted`] says so (advanced color on the primary
-//! monitor, or `MVID_SCREEN_CAPTURE=wgc`); every other case, and any failure
-//! to open, keeps libwebrtc's capturer. `MVID_SCREEN_CAPTURE=webrtc` forces
-//! libwebrtc.
+//! Used when [`wanted`] says so (advanced color on the captured monitor, or
+//! `MVID_SCREEN_CAPTURE=wgc`), and for any source picked other than the main
+//! screen (another monitor or one window), in 8-bit BGRA when the monitor
+//! has no advanced color. A main-screen share without advanced color keeps
+//! libwebrtc's capturer; `MVID_SCREEN_CAPTURE=webrtc` forces it there.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -33,7 +34,7 @@ use ::windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use ::windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, POINT};
+use ::windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, HWND, POINT};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -42,17 +43,20 @@ use ::windows::Win32::Graphics::Direct3D11::{
 };
 use ::windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use ::windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
-    MonitorFromPoint,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use ::windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use ::windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use ::windows::core::Interface;
+use std::ffi::c_void;
 
 use super::bgra_to_i420;
+use super::capture_source::ScreenSource;
 use super::source::{ErrorFn, FrameOut, sleep_until};
 
 /// scRGB value of SDR white when the display reports no white level.
@@ -70,17 +74,16 @@ pub struct ColorInfo {
     pub sdr_white: f32,
 }
 
-/// Whether to capture with this module instead of libwebrtc, and the
-/// monitor's color info.
-/// Color mode of the primary monitor for a capture that converts on the
+/// Color mode of the captured monitor for a capture that converts on the
 /// GPU (`gpu_screen_win`), or `None` when `MVID_SCREEN_CAPTURE=webrtc` asks
-/// for libwebrtc's capturer.
-pub fn capture_color() -> Option<ColorInfo> {
+/// for libwebrtc's capturer (main screen only: other sources have no
+/// libwebrtc path).
+pub fn capture_color(source: Option<ScreenSource>) -> Option<ColorInfo> {
     let forced = std::env::var("MVID_SCREEN_CAPTURE").unwrap_or_default();
-    if forced.eq_ignore_ascii_case("webrtc") {
+    if forced.eq_ignore_ascii_case("webrtc") && source.is_none_or(|s| s.is_primary()) {
         return None;
     }
-    let info = primary_color_info().unwrap_or(ColorInfo {
+    let info = color_info(target_monitor(source)).unwrap_or(ColorInfo {
         advanced: false,
         sdr_white: DEFAULT_SDR_WHITE,
     });
@@ -88,15 +91,25 @@ pub fn capture_color() -> Option<ColorInfo> {
     Some(info)
 }
 
-pub fn wanted() -> Option<ColorInfo> {
+/// Whether to capture `source` with this module instead of libwebrtc, and
+/// the color info of its monitor.
+pub fn wanted(source: Option<ScreenSource>) -> Option<ColorInfo> {
     let forced = std::env::var("MVID_SCREEN_CAPTURE").unwrap_or_default();
-    let info = primary_color_info();
+    let info = color_info(target_monitor(source));
     tracing::info!(?info, forced = %forced, "screen color mode");
+    let plain = ColorInfo {
+        advanced: false,
+        sdr_white: DEFAULT_SDR_WHITE,
+    };
+    if source.is_some_and(|s| !s.is_primary()) {
+        // libwebrtc only captures the main screen here.
+        return Some(info.unwrap_or(plain));
+    }
     match forced.to_ascii_lowercase().as_str() {
         "webrtc" => None,
         "wgc" => Some(info.unwrap_or(ColorInfo {
             advanced: true,
-            sdr_white: DEFAULT_SDR_WHITE,
+            ..plain
         })),
         _ => info.filter(|i| i.advanced),
     }
@@ -107,15 +120,57 @@ pub(super) fn primary_monitor() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
 }
 
-/// Advanced color and SDR white level of the primary monitor (the one
-/// captured), via the DisplayConfig path whose source is its GDI device.
-fn primary_color_info() -> Option<ColorInfo> {
+/// The monitor `source` is on (a window: the one showing most of it).
+pub(super) fn target_monitor(source: Option<ScreenSource>) -> HMONITOR {
+    match source {
+        None => primary_monitor(),
+        Some(ScreenSource::Monitor { handle, .. }) => HMONITOR(handle as *mut c_void),
+        // SAFETY: plain query (a stale handle gives the nearest monitor).
+        Some(ScreenSource::Window { handle, .. }) => unsafe {
+            MonitorFromWindow(HWND(handle as *mut c_void), MONITOR_DEFAULTTONEAREST)
+        },
+    }
+}
+
+/// A capture item for `source` (`None`: the main screen).
+pub(super) fn capture_item(
+    source: Option<ScreenSource>,
+) -> ::windows::core::Result<GraphicsCaptureItem> {
+    let interop = ::windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    // SAFETY: documented interop calls on monitor/window handles.
+    unsafe {
+        match source {
+            Some(ScreenSource::Window { handle, .. }) => {
+                interop.CreateForWindow(HWND(handle as *mut c_void))
+            }
+            other => interop.CreateForMonitor(target_monitor(other)),
+        }
+    }
+}
+
+/// The shared window no longer exists.
+pub(super) fn source_gone(source: Option<ScreenSource>) -> bool {
+    match source {
+        // SAFETY: plain query.
+        Some(ScreenSource::Window { handle, .. }) => unsafe {
+            !IsWindow(Some(HWND(handle as *mut c_void))).as_bool()
+        },
+        _ => false,
+    }
+}
+
+/// Message when the shared window was closed.
+pub(super) const WINDOW_CLOSED: &str = "The shared window was closed.";
+
+/// Advanced color and SDR white level of `monitor`, via the DisplayConfig
+/// path whose source is its GDI device.
+fn color_info(monitor: HMONITOR) -> Option<ColorInfo> {
     // SAFETY: documented DisplayConfig / monitor queries on correctly sized,
     // zero-initialised structures with their headers filled in.
     unsafe {
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(primary_monitor(), &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+        if !GetMonitorInfoW(monitor, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
             return None;
         }
         let gdi_name = mi.szDevice;
@@ -256,7 +311,25 @@ fn convert_rows(src: &[u8], src_pitch: usize, w: usize, h: usize, lut: &[u8], ds
     }
 }
 
-/// An open Windows Graphics Capture session of the primary monitor.
+fn pool_format(hdr: bool) -> DirectXPixelFormat {
+    if hdr {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    }
+}
+
+/// Copy `h` rows of BGRA8 (`src_pitch` bytes apart) tightly into `dst`.
+fn copy_rows(src: &[u8], src_pitch: usize, w: usize, h: usize, dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(w * h * 4);
+    for row in src.chunks(src_pitch).take(h) {
+        dst.extend_from_slice(&row[..w * 4]);
+    }
+}
+
+/// An open Windows Graphics Capture session of a monitor or window
+/// (FP16 tone-mapped on the CPU with advanced color, else BGRA8).
 pub struct HdrCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -264,7 +337,10 @@ pub struct HdrCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
+    /// FP16 (advanced color): `lut` maps it to SDR. Else BGRA8.
+    hdr: bool,
     lut: Vec<u8>,
+    source: Option<ScreenSource>,
     /// Last field: dropped after every COM object above.
     _com: ComGuard,
 }
@@ -289,15 +365,20 @@ impl Drop for ComGuard {
 }
 
 impl HdrCapture {
-    /// Open a capture of the primary monitor. Call [`HdrCapture::run`] on the
-    /// same thread.
-    pub fn open(info: ColorInfo, include_cursor: bool) -> Result<Self, String> {
+    /// Open a capture of `source` (`None`: the main screen). Call
+    /// [`HdrCapture::run`] on the same thread.
+    pub fn open(
+        source: Option<ScreenSource>,
+        info: ColorInfo,
+        include_cursor: bool,
+    ) -> Result<Self, String> {
         // On error the guard drops after open_inner's COM objects.
         let com = ComGuard::new();
-        Self::open_inner(info, include_cursor, com).map_err(|e| e.to_string())
+        Self::open_inner(source, info, include_cursor, com).map_err(|e| e.to_string())
     }
 
     fn open_inner(
+        source: Option<ScreenSource>,
         info: ColorInfo,
         include_cursor: bool,
         com: ComGuard,
@@ -327,13 +408,12 @@ impl HdrCapture {
             let dxgi: IDXGIDevice = device.cast()?;
             let rt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
 
-            let interop =
-                ::windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            let item: GraphicsCaptureItem = interop.CreateForMonitor(primary_monitor())?;
+            let item = capture_item(source)?;
             let size = item.Size()?;
+            let hdr = info.advanced;
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &rt_device,
-                DirectXPixelFormat::R16G16B16A16Float,
+                pool_format(hdr),
                 3,
                 size,
             )?;
@@ -347,7 +427,9 @@ impl HdrCapture {
                 w = size.Width,
                 h = size.Height,
                 sdr_white = info.sdr_white,
-                "screen capture: Windows Graphics Capture, FP16 -> SDR"
+                hdr,
+                window = matches!(source, Some(ScreenSource::Window { .. })),
+                "screen capture: Windows Graphics Capture"
             );
             Ok(Self {
                 device,
@@ -356,7 +438,13 @@ impl HdrCapture {
                 pool,
                 session,
                 size,
-                lut: build_lut(info.sdr_white),
+                hdr,
+                lut: if hdr {
+                    build_lut(info.sdr_white)
+                } else {
+                    Vec::new()
+                },
+                source,
                 _com: com,
             })
         }
@@ -370,9 +458,17 @@ impl HdrCapture {
         let mut last_push = Instant::now();
         let mut frames = 0u64;
         let mut next = Instant::now();
+        let mut checked = Instant::now();
         loop {
             if !sleep_until(next, &stop) {
                 break;
+            }
+            if checked.elapsed() >= Duration::from_secs(1) {
+                checked = Instant::now();
+                if source_gone(self.source) {
+                    on_error(WINDOW_CLOSED.into());
+                    break;
+                }
             }
             next += out.interval(fps);
             let now = Instant::now();
@@ -428,12 +524,8 @@ impl HdrCapture {
         if content.Width != self.size.Width || content.Height != self.size.Height {
             self.size = content;
             *staging = None;
-            self.pool.Recreate(
-                &self.rt_device,
-                DirectXPixelFormat::R16G16B16A16Float,
-                3,
-                content,
-            )?;
+            self.pool
+                .Recreate(&self.rt_device, pool_format(self.hdr), 3, content)?;
             return Ok(None);
         }
         // SAFETY: documented D3D11 calls; the mapped pointer is read only
@@ -469,9 +561,14 @@ impl HdrCapture {
             let w = (content.Width.max(0) as u32).min(desc.Width);
             let h = (content.Height.max(0) as u32).min(desc.Height);
             let pitch = mapped.RowPitch as usize;
-            if !mapped.pData.is_null() && pitch >= w as usize * 8 && h > 0 {
+            let bpp = if self.hdr { 8 } else { 4 };
+            if !mapped.pData.is_null() && pitch >= w as usize * bpp && h > 0 {
                 let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize);
-                convert_rows(src, pitch, w as usize, h as usize, &self.lut, bgra);
+                if self.hdr {
+                    convert_rows(src, pitch, w as usize, h as usize, &self.lut, bgra);
+                } else {
+                    copy_rows(src, pitch, w as usize, h as usize, bgra);
+                }
             }
             self.context.Unmap(st, 0);
             Ok(Some((w, h)))
@@ -527,5 +624,13 @@ mod tests {
         let mut out = Vec::new();
         convert_rows(&src, 16, 1, 1, &build_lut(1.0), &mut out);
         assert_eq!(out, vec![0, 188, 255, 255]);
+    }
+
+    #[test]
+    fn bgra_rows_drop_padding() {
+        let src = [1, 2, 3, 4, 9, 9, 5, 6, 7, 8, 9, 9];
+        let mut out = Vec::new();
+        copy_rows(&src, 6, 1, 2, &mut out);
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

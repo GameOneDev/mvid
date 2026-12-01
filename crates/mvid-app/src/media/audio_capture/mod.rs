@@ -13,8 +13,8 @@
 //!   [`AudioMeter`], and feeds the [`NativeAudioSource`].
 //! * **[`ScreenAudio`]** is what `core.rs` uses: one per screen share. It
 //!   creates the source + track up front (so they can be published at any time),
-//!   learns what the user shares (macOS picker observer, or "whole screen" on
-//!   Windows/Linux), maps that to a target excluding Mumble and mvid-app, and
+//!   learns what the user shares (macOS picker observer, mvid's own picker on
+//!   Windows, "whole screen" on Linux), maps that to a target excluding Mumble and mvid-app, and
 //!   reports [`AudioStatus`] changes.
 //!
 //! `util.rs` holds the pure helpers the backends share (channel layout to
@@ -83,9 +83,9 @@ pub enum AudioCaptureTarget {
     TestTone,
 }
 
-/// What the user picked to share (from the macOS picker observer; always
-/// [`ShareSelection::Display`] on Windows/Linux, where mvid shares whole
-/// screens only).
+/// What the user picked to share (from the macOS picker observer, or mvid's
+/// own picker on Windows; [`ShareSelection::Display`] on Linux, where mvid
+/// shares whole screens only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShareSelection {
     /// A whole display.
@@ -144,6 +144,10 @@ pub struct ScreenAudioOptions {
     pub mumble_pid: Option<u32>,
     /// Stream the synthetic tone instead of computer audio.
     pub test_tone: bool,
+    /// What the user picked in mvid's own picker (Windows): a window's
+    /// program gets app-only audio. `None`: the whole display (or, on macOS,
+    /// what the system picker reports).
+    pub selection: Option<ShareSelection>,
 }
 
 /// Whole-screen audio without Mumble's PID (it would carry the voice chat).
@@ -300,8 +304,8 @@ fn start_backend(
 
 /// Starts watching what the user picks in the screen-share picker, before the
 /// video capture presents it. `None`: selection cannot be observed here
-/// (Windows/Linux: mvid always shares whole screens, so the caller assumes
-/// [`ShareSelection::Display`]).
+/// (Windows: known from mvid's picker, [`ScreenAudioOptions::selection`];
+/// Linux: whole screens, [`ShareSelection::Display`]).
 fn watch_selection(
     on_select: Arc<dyn Fn(ShareSelection) + Send + Sync>,
 ) -> Option<Result<Box<dyn SelectionWatch>, CaptureError>> {
@@ -362,7 +366,8 @@ impl ScreenAudio {
             });
             match watch_selection(on_select) {
                 None => {
-                    let _ = tx.send(PumpCmd::Select(ShareSelection::Display));
+                    let sel = opts.selection.clone().unwrap_or(ShareSelection::Display);
+                    let _ = tx.send(PumpCmd::Select(sel));
                 }
                 Some(Ok(w)) => watch = Some(w),
                 Some(Err(e)) => {
@@ -729,6 +734,7 @@ mod tests {
             ScreenAudioOptions {
                 mumble_pid: None,
                 test_tone: true,
+                selection: None,
             },
             Arc::new(move |s| st.lock().push(s)),
         )

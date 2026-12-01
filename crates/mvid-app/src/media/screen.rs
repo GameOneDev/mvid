@@ -25,6 +25,9 @@ use super::source::{ErrorFn, FrameOut, sleep_until};
 pub struct ScreenCapture {
     pub fps: u32,
     pub include_cursor: bool,
+    /// What to show (mvid's picker, Windows); `None`: the main screen (or
+    /// the system picker on macOS).
+    pub source: Option<super::capture_source::ScreenSource>,
 }
 
 impl ScreenCapture {
@@ -36,9 +39,10 @@ impl ScreenCapture {
         // Windows with GPU encoding: capture, convert and encode on the GPU.
         #[cfg(target_os = "windows")]
         if out.is_pre_encoded()
-            && let Some(color) = super::screen_wgc::capture_color()
+            && let Some(color) = super::screen_wgc::capture_color(self.source)
         {
             match super::gpu_screen_win::run(
+                self.source,
                 color,
                 self.include_cursor,
                 self.fps,
@@ -54,17 +58,22 @@ impl ScreenCapture {
             }
         }
         #[cfg(target_os = "windows")]
-        if let Some(info) = super::screen_wgc::wanted() {
-            match super::screen_wgc::HdrCapture::open(info, self.include_cursor) {
+        if let Some(info) = super::screen_wgc::wanted(self.source) {
+            match super::screen_wgc::HdrCapture::open(self.source, info, self.include_cursor) {
                 Ok(c) => {
                     c.run(self.fps, out, stop, on_error);
                     return;
                 }
                 Err(e) => tracing::warn!(
                     error = %e,
-                    "advanced-color screen capture unavailable; using libwebrtc"
+                    "Windows Graphics Capture unavailable; using libwebrtc"
                 ),
             }
+        }
+        // libwebrtc only captures the main screen here.
+        if self.source.is_some_and(|s| !s.is_primary()) {
+            on_error("This screen or window cannot be captured on this computer.".into());
+            return;
         }
 
         // macOS: `Generic` builds `CreateGenericCapturerSck`, whose system

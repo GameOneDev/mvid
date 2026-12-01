@@ -16,6 +16,7 @@ use crate::core::{
 };
 use crate::gpu_video::{GpuTile, YuvRenderer};
 use crate::media::audio_playback::{MAX_VOLUME, StreamGain};
+use crate::media::capture_source::{ScreenChoice, ScreenSource, SourceInfo};
 use crate::media::{FrameStore, Owner, TileKey};
 use crate::p2p::WatchState;
 use crate::settings::{
@@ -100,6 +101,86 @@ fn stable_tile_px(last: [u32; 2], now: [u32; 2]) -> [u32; 2] {
         return last;
     }
     now.map(|v| v.max(16).div_ceil(16) * 16)
+}
+
+/// mvid's screen/window picker (Windows). The sources (with thumbnails) are
+/// listed on a background thread: `PrintWindow` takes a moment per window.
+struct Picker {
+    sources: Arc<parking_lot::Mutex<Option<Vec<SourceInfo>>>>,
+    textures: Vec<Option<TextureHandle>>,
+}
+
+impl Picker {
+    fn open(ctx: &egui::Context) -> Self {
+        let sources = Arc::new(parking_lot::Mutex::new(None));
+        let (s, c) = (sources.clone(), ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("mvid-picker".into())
+            .spawn(move || {
+                let list = crate::media::capture_source::list_sources();
+                *s.lock() = Some(list);
+                c.request_repaint();
+            });
+        Self {
+            sources,
+            textures: Vec::new(),
+        }
+    }
+}
+
+/// Size of a picker thumbnail cell.
+const PICK_W: f32 = 220.0;
+const PICK_H: f32 = 124.0;
+
+/// One picker entry: thumbnail (or a placeholder), title, program and size.
+/// Clicking the picture picks it.
+fn source_card(ui: &mut egui::Ui, s: &SourceInfo, tex: Option<&TextureHandle>) -> egui::Response {
+    ui.allocate_ui(Vec2::new(PICK_W, PICK_H + 44.0), |ui| {
+        ui.set_max_width(PICK_W);
+        ui.vertical(|ui| {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(PICK_W, PICK_H), egui::Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+            match tex {
+                Some(t) => {
+                    let size = t.size_vec2();
+                    let scale = (PICK_W / size.x).min(PICK_H / size.y);
+                    let img = egui::Rect::from_center_size(rect.center(), size * scale);
+                    egui::Image::new(egui::load::SizedTexture::new(t.id(), size * scale))
+                        .paint_at(ui, img);
+                }
+                None => {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "No preview",
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+            if resp.hovered() {
+                ui.painter().rect_stroke(
+                    rect,
+                    4.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ui.add(egui::Label::new(RichText::new(&s.title)).truncate());
+            let sub = if s.program.is_empty() {
+                format!("{}×{}", s.width, s.height)
+            } else {
+                format!("{} · {}×{}", s.program, s.width, s.height)
+            };
+            ui.add(egui::Label::new(RichText::new(sub).weak().small()).truncate());
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(&s.title)
+        })
+        .inner
+    })
+    .inner
 }
 
 /// Whether `tile` carries computer audio: our screen share while it is
@@ -236,6 +317,8 @@ pub struct MvidUi {
     /// Pixel size video is converted at for the tile cells (see
     /// [`stable_tile_px`]).
     tile_px: [u32; 2],
+    /// mvid's screen/window picker while open (Windows).
+    picker: Option<Picker>,
     /// The consent prompt as last shown (to notice new reasons to ask).
     last_prompt: Option<P2pPrompt>,
     settings_open: bool,
@@ -298,6 +381,7 @@ impl MvidUi {
             },
             enlarged: None,
             tile_px: [0, 0],
+            picker: None,
             last_prompt: None,
             settings_open: false,
             video_draft: None,
@@ -371,7 +455,11 @@ impl MvidUi {
                         .color(Color32::LIGHT_RED),
                 );
             } else if ui.button("🖥 Share screen").clicked() {
-                self.send(UiCommand::StartScreen);
+                if crate::media::capture_source::picker_supported() {
+                    self.picker = Some(Picker::open(ui.ctx()));
+                } else {
+                    self.send(UiCommand::StartScreen);
+                }
             }
             ui.separator();
             if vm.sharing_camera {
@@ -1473,6 +1561,108 @@ impl MvidUi {
         });
     }
 
+    /// The screen/window picker while open: picking one starts the share.
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.picker.as_mut() else {
+            return;
+        };
+        let list = p.sources.lock().clone();
+        if let Some(list) = &list
+            && p.textures.len() != list.len()
+        {
+            p.textures = list
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    s.thumbnail.as_ref().map(|t| {
+                        ctx.load_texture(
+                            format!("mvid-pick-{i}"),
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [t.width as usize, t.height as usize],
+                                &t.rgba,
+                            ),
+                            TextureOptions::LINEAR,
+                        )
+                    })
+                })
+                .collect();
+        }
+        let mut chosen: Option<ScreenChoice> = None;
+        let (mut close, mut refresh) = (false, false);
+        let textures = &p.textures;
+        let resp = egui::Modal::new(egui::Id::new("screen-picker")).show(ctx, |ui| {
+            ui.set_width(3.0 * (PICK_W + 16.0) + 24.0);
+            ui.heading("Share your screen");
+            ui.label(
+                RichText::new(
+                    "Pick a screen, or one window (viewers then only hear that program).",
+                )
+                .weak(),
+            );
+            ui.add_space(4.0);
+            match &list {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for screens and windows…");
+                    });
+                }
+                Some(list) => {
+                    egui::ScrollArea::vertical()
+                        .max_height(520.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (heading, monitors) in [("Screens", true), ("Windows", false)] {
+                                let items: Vec<usize> = (0..list.len())
+                                    .filter(|&i| {
+                                        matches!(list[i].source, ScreenSource::Monitor { .. })
+                                            == monitors
+                                    })
+                                    .collect();
+                                if items.is_empty() {
+                                    continue;
+                                }
+                                ui.strong(heading);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 12.0);
+                                    for i in items {
+                                        let tex = textures.get(i).and_then(|t| t.as_ref());
+                                        if source_card(ui, &list[i], tex).clicked() {
+                                            chosen = Some(ScreenChoice {
+                                                source: list[i].source,
+                                                title: list[i].title.clone(),
+                                            });
+                                        }
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                        });
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("↻ Refresh").clicked() {
+                    refresh = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if let Some(c) = chosen {
+            self.picker = None;
+            self.send(UiCommand::StartScreenSource(c));
+        } else if close {
+            self.picker = None;
+        } else if refresh {
+            self.picker = Some(Picker::open(ctx));
+        }
+    }
+
     fn dialogs(&self, ctx: &egui::Context, vm: &ViewModel) {
         // Held watch requests expire (and the viewer is turned away) if
         // nobody answers, while the trust prompt waits: show those first.
@@ -2017,6 +2207,7 @@ impl MvidUi {
         self.sync_stats_wanted(&tiles);
         self.settings_window(&ctx, &vm);
         self.dialogs(&ctx, &vm);
+        self.picker_window(&ctx);
         if let Some((attention, focus)) =
             prompt_attention(self.last_prompt.as_ref(), vm.p2p_prompt.as_ref())
         {
@@ -2438,6 +2629,7 @@ mod tests {
             textures: TileTextures::default(),
             enlarged: None,
             tile_px: [0, 0],
+            picker: None,
             last_prompt: None,
             settings_open: false,
             video_draft: None,
