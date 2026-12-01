@@ -436,12 +436,16 @@ impl H264Encoder {
         timestamp_us: i64,
     ) -> Result<Vec<AccessUnit>, String> {
         // SAFETY: MF calls on the encoder's thread.
-        self.feed(|e| unsafe { e.nv12_sample(frame, timestamp_us) })
+        self.feed(true, |e| unsafe { e.nv12_sample(frame, timestamp_us) })
     }
 
     /// Encode an NV12 texture of the device given to
     /// [`H264Encoder::open_d3d`] (same size as the encoder). The texture must
     /// not be written again until a few more frames were encoded.
+    ///
+    /// Pipelined: does not wait for this frame's output (it comes from a
+    /// later call or [`H264Encoder::poll`]), so encoder latency does not
+    /// lower the capture rate.
     pub fn encode_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -450,7 +454,7 @@ impl H264Encoder {
         let duration = 10_000_000 / i64::from(self.fps.max(1));
         // SAFETY: documented MF calls; the buffer holds its own reference to
         // the texture.
-        self.feed(|_| unsafe {
+        self.feed(false, |_| unsafe {
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
@@ -460,10 +464,18 @@ impl H264Encoder {
         })
     }
 
+    /// Access units that became ready since the last call (pipelined use).
+    pub fn poll(&mut self) -> Result<Vec<AccessUnit>, String> {
+        let mut out = Vec::new();
+        self.pump(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
     /// Feed the sample `make` builds when the encoder wants input, and
-    /// collect output (waiting briefly for this frame's).
+    /// collect output (with `wait`, waiting briefly for this frame's).
     fn feed(
         &mut self,
+        wait: bool,
         make: impl FnOnce(&Self) -> ::windows::core::Result<IMFSample>,
     ) -> Result<Vec<AccessUnit>, String> {
         let mut out = Vec::new();
@@ -486,6 +498,10 @@ impl H264Encoder {
         }
         self.force_key = false;
         self.need_input -= 1;
+        if !wait {
+            self.pump(&mut out).map_err(|e| e.to_string())?;
+            return Ok(out);
+        }
         let before = out.len();
         let deadline = Instant::now() + OUTPUT_WAIT;
         while out.len() == before && Instant::now() < deadline {

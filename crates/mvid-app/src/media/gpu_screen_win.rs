@@ -68,8 +68,12 @@ use super::hw_encoder_win::H264Encoder;
 use super::screen_wgc::{ColorInfo, primary_monitor};
 use super::source::{ErrorFn, FrameOut, sleep_until};
 
-/// NV12 textures the encoder reads, reused round robin.
-const RING: usize = 4;
+/// NV12 textures the encoder reads, reused round robin (encoding is
+/// pipelined: a texture may still be read a few frames after it was fed).
+const RING: usize = 8;
+/// Capture buffers of the frame pool (more than 2 so high refresh rates do
+/// not wait for us to release one).
+const POOL_BUFFERS: i32 = 3;
 /// Re-send the last picture this often while the screen does not change.
 const REPEAT_IDLE: Duration = Duration::from_millis(500);
 
@@ -364,12 +368,13 @@ impl Pipeline {
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &rt_device,
                 pixel_format(hdr),
-                2,
+                POOL_BUFFERS,
                 pool_size,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
             let _ = session.SetIsCursorCaptureEnabled(include_cursor);
             let _ = session.SetIsBorderRequired(false);
+            allow_full_rate(&session);
             let tone = if hdr {
                 Some(ToneMap::new(&device, color.sdr_white)?)
             } else {
@@ -618,6 +623,26 @@ impl Pipeline {
     }
 }
 
+/// Let Windows Graphics Capture deliver frames at up to mvid's highest
+/// frame rate. Its default minimum interval between frames (Windows 11
+/// 24H2+) held captures to about 60 fps even on high-refresh monitors; the
+/// capture loop paces itself to the stream's frame rate anyway. Older
+/// Windows has no such setting (and no such limit to lift).
+pub(super) fn allow_full_rate(session: &GraphicsCaptureSession) {
+    let before = session.MinUpdateInterval().map(|t| t.Duration);
+    let want = ::windows::Foundation::TimeSpan {
+        Duration: 10_000_000 / i64::from(crate::settings::MAX_FPS),
+    };
+    match session.SetMinUpdateInterval(want) {
+        Ok(()) => tracing::info!(
+            default_100ns = ?before.ok(),
+            set_100ns = want.Duration,
+            "screen capture: minimum update interval lowered"
+        ),
+        Err(e) => tracing::debug!(error = %e, "no capture update interval setting"),
+    }
+}
+
 /// Run the GPU screen pipeline until `stop`. `Err` before the first frame
 /// is encoded means it could not open: the caller falls back.
 pub fn run(
@@ -666,6 +691,22 @@ pub fn run(
             next = now;
         }
 
+        // Encoding is pipelined: hand on what finished since the last tick.
+        if let Some(st) = p.stage.as_mut() {
+            match st.encoder.poll() {
+                Ok(units) => {
+                    for au in units {
+                        out.send_access_unit(&au.data, au.keyframe, au.width, au.height);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "GPU encoder stopped");
+                    on_error(format!("screen encoding failed ({e})"));
+                    break;
+                }
+            }
+        }
+
         let mut newest = None;
         while let Ok(f) = p.pool.TryGetNextFrame() {
             newest = Some(f);
@@ -677,7 +718,8 @@ pub fn run(
                     if c.Width != p.pool_size.Width || c.Height != p.pool_size.Height {
                         // Resolution changed: new pool and stage.
                         p.pool_size = c;
-                        p.pool.Recreate(&p.rt_device, pixel_format(p.hdr), 2, c)?;
+                        p.pool
+                            .Recreate(&p.rt_device, pixel_format(p.hdr), POOL_BUFFERS, c)?;
                         p.stage = None;
                         last = None;
                         return Ok(None);

@@ -334,13 +334,14 @@ impl HdrCapture {
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &rt_device,
                 DirectXPixelFormat::R16G16B16A16Float,
-                2,
+                3,
                 size,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
             let _ = session.SetIsCursorCaptureEnabled(include_cursor);
             // Windows 11 only; the yellow border stays on Windows 10.
             let _ = session.SetIsBorderRequired(false);
+            super::gpu_screen_win::allow_full_rate(&session);
             session.StartCapture()?;
             tracing::info!(
                 w = size.Width,
@@ -430,7 +431,7 @@ impl HdrCapture {
             self.pool.Recreate(
                 &self.rt_device,
                 DirectXPixelFormat::R16G16B16A16Float,
-                2,
+                3,
                 content,
             )?;
             return Ok(None);
