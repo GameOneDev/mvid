@@ -187,6 +187,10 @@ right-click menu of a video). Changes apply at once and are saved.
   **H.264**. Put H.264 above AV1 in the screen's codec list (**Advanced**,
   marked **GPU**) to prefer it; viewers decode AV1 on the processor, which
   costs them more at very high frame rates.
+  When short of bandwidth (and that setting is not **Keep resolution**) it
+  lowers the picture size only while the connection holds the bitrate well
+  under your maximum, and returns to full size once it recovers; at your
+  maximum bitrate your size and frame rate settings are kept.
   `MVID_GPU_ENCODE=0` in mvid's environment turns it off;
   `MVID_SCREEN_CAPTURE=webrtc` forces the older screen capture.
 - **Which camera** to use (by name; **↻** looks again after plugging one in).
