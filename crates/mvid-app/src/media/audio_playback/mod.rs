@@ -65,7 +65,8 @@ const MIX_TICK: Duration = Duration::from_millis(10);
 /// Highest volume (200 %).
 pub const MAX_VOLUME: f32 = 2.0;
 
-/// Per-stream volume (0.0..=2.0, 1.0 = as sent) and mute.
+/// Per-stream volume (slider position 0.0..=2.0, 1.0 = as sent; see
+/// [`StreamGain::factor`] for the loudness curve) and mute.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamGain {
     pub volume: f32,
@@ -82,13 +83,19 @@ impl Default for StreamGain {
 }
 
 impl StreamGain {
-    /// The linear factor applied to samples.
+    /// The factor applied to samples.
+    ///
+    /// Loudness is heard roughly logarithmically, so a linear factor left
+    /// the middle of the slider sounding almost the same and 5 % still
+    /// loud. Up to 100 % the factor is cubic (an even spread in dB: 70 % is
+    /// about -9 dB, 50 % -18 dB, 20 % -42 dB, 5 % -78 dB, 0 % silent);
+    /// above it, it rises linearly to 2x (+6 dB) at 200 %.
     pub fn factor(&self) -> f32 {
         if self.muted || !self.volume.is_finite() {
-            0.0
-        } else {
-            self.volume.clamp(0.0, MAX_VOLUME)
+            return 0.0;
         }
+        let v = self.volume.clamp(0.0, MAX_VOLUME);
+        if v <= 1.0 { v * v * v } else { v }
     }
 }
 
@@ -578,6 +585,38 @@ mod tests {
         mix_frame(&mut inputs, false, &mut out, &mut tmp);
         assert_eq!(inputs[1].ring.slots(), filled - 2 * FRAME_SAMPLES);
         assert_eq!(inputs[1].meter.dropped(), 1);
+    }
+
+    #[test]
+    fn volume_follows_a_loudness_curve() {
+        let db = |volume: f32| {
+            20.0 * StreamGain {
+                volume,
+                muted: false,
+            }
+            .factor()
+            .log10()
+        };
+        assert_eq!(db(1.0), 0.0);
+        assert!((db(0.5) + 18.06).abs() < 0.1, "{}", db(0.5));
+        assert!(db(0.05) < -75.0, "{}", db(0.05));
+        assert!((db(2.0) - 6.02).abs() < 0.1, "{}", db(2.0));
+        let f = |volume| {
+            StreamGain {
+                volume,
+                muted: false,
+            }
+            .factor()
+        };
+        assert_eq!(f(0.0), 0.0);
+        // Rising everywhere, continuous at 100 %.
+        let mut last = 0.0;
+        for i in 1..=200 {
+            let x = f(i as f32 / 100.0);
+            assert!(x > last, "{i}");
+            last = x;
+        }
+        assert!((f(1.01) - f(0.99)).abs() < 0.05);
     }
 
     #[test]

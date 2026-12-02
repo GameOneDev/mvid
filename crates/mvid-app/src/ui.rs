@@ -16,6 +16,7 @@ use crate::core::{
 };
 use crate::gpu_video::{GpuTile, YuvRenderer};
 use crate::media::audio_playback::{MAX_VOLUME, StreamGain};
+use crate::media::capture_source::{ScreenChoice, ScreenSource, SourceInfo};
 use crate::media::{FrameStore, Owner, TileKey};
 use crate::p2p::WatchState;
 use crate::settings::{
@@ -82,6 +83,139 @@ enum TileAction {
     OpenSettings,
     /// Volume/mute of a watched screen's computer audio.
     SetGain(TileKey, StreamGain),
+}
+
+/// The size to convert tile video at, given the last one and the cell size
+/// now (device pixels).
+///
+/// The cell size follows the layout, which can shift by a few pixels from
+/// frame to frame (the resizable roster grows to fit its content, bars
+/// change height). Every new size rescales each frame to it and rebuilds the
+/// tile's GPU textures, so a wobbling layout (most visible in a large or
+/// fullscreen window) made the window stutter. Keep the last size until the
+/// cell differs from it by more than ~6 % in either direction, and round to
+/// 16 px.
+fn stable_tile_px(last: [u32; 2], now: [u32; 2]) -> [u32; 2] {
+    let close = |a: u32, b: u32| a > 0 && a.abs_diff(b) * 16 <= a;
+    if close(last[0], now[0]) && close(last[1], now[1]) {
+        return last;
+    }
+    now.map(|v| v.max(16).div_ceil(16) * 16)
+}
+
+/// The largest size of aspect ratio `aspect` inside `cell`.
+fn fit_aspect(cell: Vec2, aspect: f32) -> Vec2 {
+    let s = Vec2::new(cell.x, cell.x / aspect);
+    if s.y > cell.y {
+        Vec2::new(cell.y * aspect, cell.y)
+    } else {
+        s
+    }
+}
+
+/// Your own tile while mvid is in the background: no picture, a note that
+/// the stream is still going out (the stats overlay is drawn on top).
+fn paint_paused_preview(ui: &egui::Ui, rect: egui::Rect, kind: StreamKind) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    let what = match kind {
+        StreamKind::Screen => "your screen",
+        StreamKind::Camera => "your camera",
+    };
+    painter.text(
+        rect.center() - Vec2::new(0.0, 10.0),
+        egui::Align2::CENTER_CENTER,
+        format!("● You are streaming {what}"),
+        egui::FontId::proportional(18.0),
+        Color32::LIGHT_RED,
+    );
+    painter.text(
+        rect.center() + Vec2::new(0.0, 14.0),
+        egui::Align2::CENTER_CENTER,
+        "Preview paused while mvid is in the background",
+        egui::FontId::proportional(13.0),
+        ui.visuals().weak_text_color(),
+    );
+}
+
+/// mvid's screen/window picker (Windows). The sources (with thumbnails) are
+/// listed on a background thread: `PrintWindow` takes a moment per window.
+struct Picker {
+    sources: Arc<parking_lot::Mutex<Option<Vec<SourceInfo>>>>,
+    textures: Vec<Option<TextureHandle>>,
+}
+
+impl Picker {
+    fn open(ctx: &egui::Context) -> Self {
+        let sources = Arc::new(parking_lot::Mutex::new(None));
+        let (s, c) = (sources.clone(), ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("mvid-picker".into())
+            .spawn(move || {
+                let list = crate::media::capture_source::list_sources();
+                *s.lock() = Some(list);
+                c.request_repaint();
+            });
+        Self {
+            sources,
+            textures: Vec::new(),
+        }
+    }
+}
+
+/// Size of a picker thumbnail cell.
+const PICK_W: f32 = 220.0;
+const PICK_H: f32 = 124.0;
+
+/// One picker entry: thumbnail (or a placeholder), title, program and size.
+/// Clicking the picture picks it.
+fn source_card(ui: &mut egui::Ui, s: &SourceInfo, tex: Option<&TextureHandle>) -> egui::Response {
+    ui.allocate_ui(Vec2::new(PICK_W, PICK_H + 44.0), |ui| {
+        ui.set_max_width(PICK_W);
+        ui.vertical(|ui| {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(PICK_W, PICK_H), egui::Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+            match tex {
+                Some(t) => {
+                    let size = t.size_vec2();
+                    let scale = (PICK_W / size.x).min(PICK_H / size.y);
+                    let img = egui::Rect::from_center_size(rect.center(), size * scale);
+                    egui::Image::new(egui::load::SizedTexture::new(t.id(), size * scale))
+                        .paint_at(ui, img);
+                }
+                None => {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "No preview",
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+            if resp.hovered() {
+                ui.painter().rect_stroke(
+                    rect,
+                    4.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ui.add(egui::Label::new(RichText::new(&s.title)).truncate());
+            let sub = if s.program.is_empty() {
+                format!("{}×{}", s.width, s.height)
+            } else {
+                format!("{} · {}×{}", s.program, s.width, s.height)
+            };
+            ui.add(egui::Label::new(RichText::new(sub).weak().small()).truncate());
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(&s.title)
+        })
+        .inner
+    })
+    .inner
 }
 
 /// Whether `tile` carries computer audio: our screen share while it is
@@ -215,6 +349,11 @@ pub struct MvidUi {
     cmd: mpsc::UnboundedSender<UiCommand>,
     textures: TileTextures,
     enlarged: Option<TileKey>,
+    /// Pixel size video is converted at for the tile cells (see
+    /// [`stable_tile_px`]).
+    tile_px: [u32; 2],
+    /// mvid's screen/window picker while open (Windows).
+    picker: Option<Picker>,
     /// The consent prompt as last shown (to notice new reasons to ask).
     last_prompt: Option<P2pPrompt>,
     settings_open: bool,
@@ -255,10 +394,21 @@ impl MvidUi {
         shared
             .frames
             .set_notifier(Arc::new(move || ctx.request_repaint_after(REPAINT_ONCE)));
+        watchdog::spawn(shared.frames.clone());
         // Convert video on the GPU when rendering with wgpu: the frame store
         // then hands out YUV planes instead of converting to RGBA.
         // `MVID_CPU_VIDEO=1` keeps the CPU conversion (diagnostics, drivers
         // that misbehave).
+        if let Some(rs) = &cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            // `WGPU_BACKEND=dx12` / `vulkan` / `gl` picks another one.
+            tracing::info!(
+                backend = ?info.backend,
+                gpu = %info.name,
+                driver = %info.driver_info,
+                "window rendering"
+            );
+        }
         let gpu = if std::env::var_os("MVID_CPU_VIDEO").is_some_and(|v| v != "0") {
             None
         } else {
@@ -276,6 +426,8 @@ impl MvidUi {
                 gpu,
             },
             enlarged: None,
+            tile_px: [0, 0],
+            picker: None,
             last_prompt: None,
             settings_open: false,
             video_draft: None,
@@ -349,7 +501,11 @@ impl MvidUi {
                         .color(Color32::LIGHT_RED),
                 );
             } else if ui.button("🖥 Share screen").clicked() {
-                self.send(UiCommand::StartScreen);
+                if crate::media::capture_source::picker_supported() {
+                    self.picker = Some(Picker::open(ui.ctx()));
+                } else {
+                    self.send(UiCommand::StartScreen);
+                }
             }
             ui.separator();
             if vm.sharing_camera {
@@ -662,9 +818,19 @@ impl MvidUi {
         // Only what is drawn gets converted, at about the size it is drawn.
         let ppp = ui.ctx().pixels_per_point();
         let px = [(cell.x * ppp).ceil() as u32, (cell.y * ppp).ceil() as u32];
-        self.shared
-            .frames
-            .set_visible_tiles(shown.iter().map(|&t| (t, px)).collect());
+        self.tile_px = stable_tile_px(self.tile_px, px);
+        let px = self.tile_px;
+        // While mvid is in the background your own preview pauses (nothing
+        // is converted or copied back for it); others' streams go on.
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        let paused = |t: &TileKey| !focused && t.owner == Owner::Local;
+        self.shared.frames.set_visible_tiles(
+            shown
+                .iter()
+                .filter(|t| !paused(t))
+                .map(|&t| (t, px))
+                .collect(),
+        );
         let stats_all = vm.config.video.show_stats_all;
         let stats = self.shared.stats.lock().clone();
         let idle = self.shared.stats_idle.lock().clone();
@@ -674,7 +840,15 @@ impl MvidUi {
                 ui.vertical(|ui| {
                     // Sense::click covers every mouse button: left click
                     // enlarges, right click opens the menu.
-                    let r = if let Some((tex, _, size)) = self.textures.get(tile) {
+                    let r = if paused(tile) {
+                        // Same size as the picture, so the layout stays put.
+                        let s = self.textures.get(tile).map_or(cell, |(_, _, size)| {
+                            fit_aspect(cell, size[0] as f32 / size[1].max(1) as f32)
+                        });
+                        let r = ui.allocate_response(s, egui::Sense::click());
+                        paint_paused_preview(ui, r.rect, tile.kind);
+                        r
+                    } else if let Some((tex, _, size)) = self.textures.get(tile) {
                         let aspect = size[0] as f32 / size[1].max(1) as f32;
                         let mut s = Vec2::new(cell.x, cell.x / aspect);
                         if s.y > cell.y {
@@ -786,7 +960,7 @@ impl MvidUi {
             ui.add_enabled(
                 !g.muted,
                 egui::Slider::new(&mut pct, 0.0..=MAX_VOLUME * 100.0)
-                    .step_by(5.0)
+                    .step_by(1.0)
                     .suffix(" %")
                     .text("Volume"),
             );
@@ -957,6 +1131,22 @@ impl MvidUi {
                     "Viewers hear what your computer plays, never your Mumble voice chat. \
                      Turning it off stops the audio at once.",
                 );
+                if cfg!(target_os = "windows") {
+                    ui.add_space(2.0);
+                    ui.checkbox(&mut v.gpu_encode, "Encode my screen on the graphics card")
+                        .on_hover_text(
+                            "AV1 or H.264 on the GPU (NVIDIA, AMD or Intel) instead of the \
+                             processor: higher frame rates with less CPU. Falls back to the \
+                             processor when no hardware encoder is found. Applies from the next \
+                             share.",
+                        );
+                    hint(
+                        ui,
+                        "Uses AV1 when the GPU can (NVIDIA RTX 40, AMD RX 7000, Intel Arc or \
+                         newer), else H.264; put H.264 above AV1 in the screen's codec list \
+                         (Advanced) to prefer it. Viewers decode AV1 on the processor.",
+                    );
+                }
             }
         }
 
@@ -968,6 +1158,28 @@ impl MvidUi {
 
         ui.add_space(6.0);
         ui.strong("While watching");
+        ui.horizontal(|ui| {
+            ui.label("Extra buffering");
+            let name = |ms: u32| {
+                if ms == 0 {
+                    "Off (lowest delay)".to_string()
+                } else {
+                    format!("{ms} ms")
+                }
+            };
+            egui::ComboBox::from_id_salt("watch-buffer")
+                .selected_text(name(v.watch_buffer_ms))
+                .show_ui(ui, |ui| {
+                    for ms in crate::settings::WATCH_BUFFERS_MS {
+                        ui.selectable_value(&mut v.watch_buffer_ms, ms, name(ms));
+                    }
+                });
+        });
+        hint(
+            ui,
+            "Holds received video and sound this much longer before showing it, so short \
+             network hiccups do not show as stutter. Adds that much delay; applies at once.",
+        );
         ui.checkbox(&mut v.keep_screen_awake, "Keep screen awake while watching");
         hint(
             ui,
@@ -1440,6 +1652,108 @@ impl MvidUi {
         });
     }
 
+    /// The screen/window picker while open: picking one starts the share.
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.picker.as_mut() else {
+            return;
+        };
+        let list = p.sources.lock().clone();
+        if let Some(list) = &list
+            && p.textures.len() != list.len()
+        {
+            p.textures = list
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    s.thumbnail.as_ref().map(|t| {
+                        ctx.load_texture(
+                            format!("mvid-pick-{i}"),
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [t.width as usize, t.height as usize],
+                                &t.rgba,
+                            ),
+                            TextureOptions::LINEAR,
+                        )
+                    })
+                })
+                .collect();
+        }
+        let mut chosen: Option<ScreenChoice> = None;
+        let (mut close, mut refresh) = (false, false);
+        let textures = &p.textures;
+        let resp = egui::Modal::new(egui::Id::new("screen-picker")).show(ctx, |ui| {
+            ui.set_width(3.0 * (PICK_W + 16.0) + 24.0);
+            ui.heading("Share your screen");
+            ui.label(
+                RichText::new(
+                    "Pick a screen, or one window (viewers then only hear that program).",
+                )
+                .weak(),
+            );
+            ui.add_space(4.0);
+            match &list {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for screens and windows…");
+                    });
+                }
+                Some(list) => {
+                    egui::ScrollArea::vertical()
+                        .max_height(520.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (heading, monitors) in [("Screens", true), ("Windows", false)] {
+                                let items: Vec<usize> = (0..list.len())
+                                    .filter(|&i| {
+                                        matches!(list[i].source, ScreenSource::Monitor { .. })
+                                            == monitors
+                                    })
+                                    .collect();
+                                if items.is_empty() {
+                                    continue;
+                                }
+                                ui.strong(heading);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 12.0);
+                                    for i in items {
+                                        let tex = textures.get(i).and_then(|t| t.as_ref());
+                                        if source_card(ui, &list[i], tex).clicked() {
+                                            chosen = Some(ScreenChoice {
+                                                source: list[i].source,
+                                                title: list[i].title.clone(),
+                                            });
+                                        }
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                        });
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("↻ Refresh").clicked() {
+                    refresh = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if let Some(c) = chosen {
+            self.picker = None;
+            self.send(UiCommand::StartScreenSource(c));
+        } else if close {
+            self.picker = None;
+        } else if refresh {
+            self.picker = Some(Picker::open(ctx));
+        }
+    }
+
     fn dialogs(&self, ctx: &egui::Context, vm: &ViewModel) {
         // Held watch requests expire (and the viewer is turned away) if
         // nobody answers, while the trust prompt waits: show those first.
@@ -1653,6 +1967,8 @@ fn advanced_stream(
     encodable: &[Codec],
 ) -> bool {
     let before = p.clone();
+    // Windows screen shares can encode AV1/H.264 on the GPU.
+    let gpu_list = cfg!(target_os = "windows") && kind == StreamKind::Screen;
     egui::Grid::new(("advanced", kind.as_str()))
         .num_columns(2)
         .spacing([12.0, 4.0])
@@ -1677,7 +1993,7 @@ fn advanced_stream(
             ui.label("Max frame rate");
             ui.add(
                 egui::DragValue::new(&mut p.max_fps)
-                    .range(1..=60)
+                    .range(1..=crate::settings::MAX_FPS)
                     .speed(0.2)
                     .suffix(" fps"),
             );
@@ -1701,6 +2017,14 @@ fn advanced_stream(
                 for (i, c) in order.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.monospace(format!("{}. {}", i + 1, c.label()));
+                        if gpu_list && crate::settings::GpuCodec::from_codec(*c).is_some() {
+                            ui.label(RichText::new("GPU").small().color(Color32::LIGHT_GREEN))
+                                .on_hover_text(
+                                    "Can be encoded on the graphics card (Settings: Encode my \
+                                     screen on the graphics card). It then uses AV1, or H.264 \
+                                     when it is above AV1 here or the GPU has no AV1 encoder.",
+                                );
+                        }
                         if ui
                             .add_enabled(i > 0, egui::Button::new("⏶").small())
                             .clicked()
@@ -1953,8 +2277,10 @@ impl MvidUi {
         if self.shared.quit.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        watchdog::phase(watchdog::TEXTURES);
         let vm = self.shared.vm.lock().clone();
         let tiles = self.textures.sync(&ctx, &self.shared.frames);
+        watchdog::phase(watchdog::PANELS);
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1980,10 +2306,13 @@ impl MvidUi {
             .resizable(true)
             .default_size(200.0)
             .show(ui, |ui| self.roster(ui, &vm));
+        watchdog::phase(watchdog::TILES);
         egui::CentralPanel::default_margins().show(ui, |ui| self.tiles(ui, &vm, &tiles));
         self.sync_stats_wanted(&tiles);
+        watchdog::phase(watchdog::DIALOGS);
         self.settings_window(&ctx, &vm);
         self.dialogs(&ctx, &vm);
+        self.picker_window(&ctx);
         if let Some((attention, focus)) =
             prompt_attention(self.last_prompt.as_ref(), vm.p2p_prompt.as_ref())
         {
@@ -1995,11 +2324,251 @@ impl MvidUi {
         if self.last_prompt != vm.p2p_prompt {
             self.last_prompt = vm.p2p_prompt.clone();
         }
+        watchdog::frame_done();
+    }
+}
+
+/// Holds UI frames to the refresh rate of the monitor the window is on
+/// (Windows). egui repaints on every mouse event, and vsync normally keeps
+/// that to one frame per refresh; but a window on a monitor wired to another
+/// GPU than the one drawing it (a second monitor on the integrated GPU) is
+/// presented through a cross-adapter copy that does not wait for vsync, so a
+/// 1000–8000 Hz mouse drew thousands of frames a second. On a maximized
+/// window that backed up the copies until the window froze for seconds.
+mod pacer {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct State {
+        /// When the previous frame started.
+        last: Option<Instant>,
+        /// One refresh of the window's monitor; zero when unknown (no cap).
+        period: Duration,
+        checked: Option<Instant>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        last: None,
+        period: Duration::ZERO,
+        checked: None,
+    });
+
+    /// Re-reads the refresh rate this often (window moved to another
+    /// monitor, display mode changed).
+    const RECHECK: Duration = Duration::from_secs(1);
+    /// Wait for a little less than a refresh, so frames vsync already paces
+    /// (timing jitter included) never wait here.
+    const SLACK: Duration = Duration::from_micros(1500);
+
+    /// Called at the start of every frame: sleeps until a refresh period
+    /// after the previous frame started.
+    pub fn wait(frame: &eframe::Frame) {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if s.checked.is_none_or(|t| now - t >= RECHECK) {
+            s.checked = Some(now);
+            s.period = refresh_hz(frame)
+                .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)))
+                .unwrap_or(Duration::ZERO);
+        }
+        if let Some(last) = s.last {
+            let due = last + s.period.saturating_sub(SLACK);
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        s.last = Some(Instant::now());
+    }
+
+    #[cfg(windows)]
+    fn refresh_hz(frame: &eframe::Frame) -> Option<u32> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+        };
+        use windows::core::PCWSTR;
+
+        let RawWindowHandle::Win32(h) = frame.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = HWND(h.hwnd.get() as *mut _);
+        // SAFETY: documented monitor queries on our own live window, with
+        // correctly sized structures whose size fields are filled in.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(monitor, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+                return None;
+            }
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(
+                PCWSTR(mi.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+            .as_bool()
+            {
+                return None;
+            }
+            // 0 and 1 mean "hardware default".
+            (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+        }
+    }
+
+    /// Elsewhere vsync paces the window; no extra cap.
+    #[cfg(not(windows))]
+    fn refresh_hz(_frame: &eframe::Frame) -> Option<u32> {
+        None
+    }
+}
+
+/// Finds out where the window hangs when it stops responding: the UI marks
+/// what it is doing; a thread logs a warning once it is stuck for
+/// [`STALL`](watchdog::STALL), naming the step, or, when the UI code finished
+/// but no frame follows while video keeps arriving, rendering/presenting.
+mod watchdog {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::media::FrameStore;
+
+    /// Between frames: egui painting/presenting, or waiting for events.
+    pub const IDLE: u8 = 0;
+    pub const TEXTURES: u8 = 1;
+    pub const PANELS: u8 = 2;
+    pub const TILES: u8 = 3;
+    pub const DIALOGS: u8 = 4;
+
+    pub const STALL: Duration = Duration::from_secs(5);
+
+    static PHASE: AtomicU8 = AtomicU8::new(IDLE);
+    static LAST_DONE_MS: AtomicU64 = AtomicU64::new(0);
+    /// Start of the current frame's UI work, and totals for the slow-frame
+    /// report (µs).
+    static FRAME_START_US: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static BUSY_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_US: AtomicU64 = AtomicU64::new(0);
+    /// How often to check for slow UI frames.
+    const REPORT_EVERY: Duration = Duration::from_secs(10);
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    fn now_ms() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn name(p: u8) -> &'static str {
+        match p {
+            TEXTURES => "updating video textures",
+            PANELS => "drawing the top/side panels",
+            TILES => "drawing the video tiles",
+            DIALOGS => "drawing settings or dialogs",
+            _ => "rendering/presenting the frame (egui/wgpu/GPU driver)",
+        }
+    }
+
+    fn now_us() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+
+    pub fn phase(p: u8) {
+        if p == TEXTURES {
+            FRAME_START_US.store(now_us(), Ordering::Relaxed);
+        }
+        PHASE.store(p, Ordering::Relaxed);
+    }
+
+    pub fn frame_done() {
+        PHASE.store(IDLE, Ordering::Relaxed);
+        LAST_DONE_MS.store(now_ms(), Ordering::Relaxed);
+        let start = FRAME_START_US.load(Ordering::Relaxed);
+        if start > 0 {
+            let us = now_us().saturating_sub(start);
+            FRAMES.fetch_add(1, Ordering::Relaxed);
+            BUSY_US.fetch_add(us, Ordering::Relaxed);
+            MAX_US.fetch_max(us, Ordering::Relaxed);
+        }
+    }
+
+    /// Every [`REPORT_EVERY`]: log the window's frame rate and the time our
+    /// UI code took per frame when it is slow (a window that gets laggy over
+    /// time shows here first).
+    fn report(since: &mut Instant) {
+        if since.elapsed() < REPORT_EVERY {
+            return;
+        }
+        let secs = since.elapsed().as_secs_f64();
+        *since = Instant::now();
+        let frames = FRAMES.swap(0, Ordering::Relaxed);
+        let busy = BUSY_US.swap(0, Ordering::Relaxed);
+        let max = MAX_US.swap(0, Ordering::Relaxed);
+        if frames == 0 {
+            return;
+        }
+        let avg_ms = busy as f64 / frames as f64 / 1000.0;
+        let max_ms = max as f64 / 1000.0;
+        if avg_ms >= 8.0 || max_ms >= 50.0 {
+            tracing::warn!(
+                fps = format!("{:.0}", frames as f64 / secs),
+                avg_ui_ms = format!("{avg_ms:.1}"),
+                max_ui_ms = format!("{max_ms:.1}"),
+                "window frames are slow"
+            );
+        }
+    }
+
+    pub fn spawn(frames: Arc<FrameStore>) {
+        frame_done();
+        let _ = std::thread::Builder::new()
+            .name("mvid-ui-watchdog".into())
+            .spawn(move || {
+                let mut warned: Option<u64> = None;
+                let mut last_seq = frames.seq();
+                let mut since = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    report(&mut since);
+                    let done = LAST_DONE_MS.load(Ordering::Relaxed);
+                    let stalled = Duration::from_millis(now_ms().saturating_sub(done));
+                    let seq = frames.seq();
+                    let video_moving = seq != last_seq;
+                    last_seq = seq;
+                    if let Some(at) = warned {
+                        if done != at {
+                            tracing::warn!("window responsive again");
+                            warned = None;
+                        }
+                        continue;
+                    }
+                    if stalled < STALL {
+                        continue;
+                    }
+                    let p = PHASE.load(Ordering::Relaxed);
+                    // Idle without new video is just a quiet window.
+                    if p != IDLE || video_moving {
+                        tracing::warn!(
+                            secs = stalled.as_secs(),
+                            stuck_in = name(p),
+                            "window not responding"
+                        );
+                        warned = Some(done);
+                    }
+                }
+            });
     }
 }
 
 impl eframe::App for MvidUi {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        pacer::wait(frame);
         self.logic_pass(ctx);
     }
 
@@ -2013,6 +2582,20 @@ mod tests {
     use super::*;
     use crate::core::BridgeView;
     use mvid_proto::ipc::PeerInfo;
+
+    #[test]
+    fn tile_size_ignores_layout_wobble() {
+        let first = stable_tile_px([0, 0], [1701, 703]);
+        assert_eq!(first, [1712, 704]);
+        // A few pixels of layout change keep the size (no rescale, no new
+        // textures).
+        for now in [[1690, 700], [1720, 710], [1701, 703], [1650, 690]] {
+            assert_eq!(stable_tile_px(first, now), first, "{now:?}");
+        }
+        // A real resize (window, layout, fullscreen) takes the new size.
+        assert_eq!(stable_tile_px(first, [3401, 1403]), [3408, 1408]);
+        assert_eq!(stable_tile_px(first, [1501, 703]), [1504, 704]);
+    }
 
     /// The network fields become one command: blank lines dropped, no
     /// TURN entry without URLs.
@@ -2390,6 +2973,8 @@ mod tests {
             cmd,
             textures: TileTextures::default(),
             enlarged: None,
+            tile_px: [0, 0],
+            picker: None,
             last_prompt: None,
             settings_open: false,
             video_draft: None,

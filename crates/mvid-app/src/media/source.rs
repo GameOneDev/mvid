@@ -13,6 +13,7 @@ use livekit::webrtc::video_source::native::NativeVideoSource;
 use mvid_proto::StreamKind;
 
 use super::{FrameSink, TileKey};
+use crate::settings::{Codec, GpuCodec, MAX_FPS};
 
 /// Live caps on what a source sends: picture height (frames are scaled
 /// down to it) and frame rate (capture loops pace themselves by it). Shared
@@ -21,6 +22,12 @@ use super::{FrameSink, TileKey};
 pub struct CaptureLimits {
     max_height: AtomicU32,
     max_fps: AtomicU32,
+    /// GPU encoding may lower the picture size when short of bitrate (the
+    /// "when short of bandwidth" setting is not "keep resolution"; on the
+    /// CPU path libwebrtc decides this itself).
+    adapt_size: AtomicBool,
+    /// The configured bitrate cap (bits/s, saturated); 0 = unknown.
+    max_bitrate: AtomicU32,
 }
 
 impl CaptureLimits {
@@ -28,13 +35,33 @@ impl CaptureLimits {
     pub fn new(max_height: u32, max_fps: u32) -> Arc<Self> {
         Arc::new(Self {
             max_height: AtomicU32::new(max_height),
-            max_fps: AtomicU32::new(max_fps.clamp(1, 60)),
+            max_fps: AtomicU32::new(max_fps.clamp(1, MAX_FPS)),
+            adapt_size: AtomicBool::new(false),
+            max_bitrate: AtomicU32::new(0),
         })
+    }
+
+    pub fn set_adapt_size(&self, yes: bool) {
+        self.adapt_size.store(yes, Ordering::Relaxed);
+    }
+
+    pub fn set_max_bitrate(&self, bps: u64) {
+        self.max_bitrate
+            .store(bps.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+    }
+
+    pub fn max_bitrate(&self) -> u32 {
+        self.max_bitrate.load(Ordering::Relaxed)
+    }
+
+    pub fn adapt_size(&self) -> bool {
+        self.adapt_size.load(Ordering::Relaxed)
     }
 
     pub fn set(&self, max_height: u32, max_fps: u32) {
         self.max_height.store(max_height, Ordering::Relaxed);
-        self.max_fps.store(max_fps.clamp(1, 60), Ordering::Relaxed);
+        self.max_fps
+            .store(max_fps.clamp(1, MAX_FPS), Ordering::Relaxed);
     }
 
     pub fn max_height(&self) -> u32 {
@@ -42,7 +69,7 @@ impl CaptureLimits {
     }
 
     pub fn max_fps(&self) -> u32 {
-        self.max_fps.load(Ordering::Relaxed).clamp(1, 60)
+        self.max_fps.load(Ordering::Relaxed).clamp(1, MAX_FPS)
     }
 
     /// Time between captured frames.
@@ -65,6 +92,87 @@ pub struct FrameOut {
     live: Arc<AtomicBool>,
     on_live: Option<LiveFn>,
     limits: Option<Arc<CaptureLimits>>,
+    /// Encode on the GPU and feed `source` (a pre-encoded source) access
+    /// units instead of raw frames.
+    gpu: Option<GpuEncode>,
+    /// GPU encoding's own resolution adaptation ([`next_scale`]).
+    adapt: Arc<parking_lot::Mutex<SizeAdapt>>,
+}
+
+/// State of GPU encoding's resolution adaptation.
+#[derive(Debug)]
+struct SizeAdapt {
+    /// Fraction of the capped size sent (1.0 = all of it).
+    scale: f32,
+    changed: Instant,
+    /// The capped size before scaling (last [`FrameOut::target_size`]).
+    base: (u32, u32),
+    /// When the stream started (see [`WARMUP`]).
+    started: Instant,
+    /// libwebrtc's latest target bitrate (bits/s), 0 before the first.
+    target_bps: u32,
+}
+
+impl Default for SizeAdapt {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            changed: Instant::now(),
+            base: (0, 0),
+            started: Instant::now(),
+            target_bps: 0,
+        }
+    }
+}
+
+/// Smallest fraction of the capped size GPU adaptation goes down to.
+const MIN_SCALE: f32 = 0.25;
+/// Never adapt below this many lines.
+const MIN_ADAPT_HEIGHT: u32 = 360;
+
+/// Frame rate bits per pixel are counted at: beyond it consecutive frames
+/// differ so little that more of them cost few extra bits (a 120 fps stream
+/// does not need twice the bitrate of a 60 fps one at the same quality).
+const BPP_FPS_CAP: u32 = 60;
+/// No step down this soon after the stream starts: libwebrtc's bandwidth
+/// estimate starts low and ramps up over the first seconds.
+const WARMUP: Duration = Duration::from_secs(10);
+
+/// GPU encoding's resolution step (libwebrtc cannot resize pre-encoded
+/// frames, so mvid does what it does on the CPU path).
+///
+/// `bpp` is the target bitrate per pixel per frame at the current size
+/// (frame rate capped at [`BPP_FPS_CAP`]); `share` is the target as a share
+/// of the configured maximum bitrate. Only a network that holds the target
+/// well under the maximum shrinks the picture: at the maximum, the user's
+/// own size/rate/bitrate settings are the trade-off, whatever the bpp.
+/// Starved: 25 % smaller (at most every 2 s); plenty, or back near the
+/// maximum: back up (at most every 6 s). The gap between the thresholds is
+/// wider than one step, so it settles.
+fn next_scale(scale: f32, bpp: f64, share: f64, codec: GpuCodec, since_change: Duration) -> f32 {
+    let (low, high) = match codec {
+        GpuCodec::H264 => (0.02, 0.05),
+        GpuCodec::Av1 => (0.012, 0.03),
+    };
+    let short = share < 0.6;
+    if short && bpp < low && scale > MIN_SCALE && since_change >= Duration::from_secs(2) {
+        (scale * 0.75).max(MIN_SCALE)
+    } else if (bpp > high || share >= 0.85) && scale < 1.0 && since_change >= Duration::from_secs(6)
+    {
+        (scale / 0.75).min(1.0)
+    } else {
+        scale
+    }
+}
+
+/// Settings of [`FrameOut`]'s GPU encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuEncode {
+    /// Starting bitrate (bits/s) until libwebrtc asks for another.
+    pub bitrate_bps: u32,
+    /// Wanted codec ([`LocalVideo::start_with`] falls back to H.264 when
+    /// the GPU has no encoder for it).
+    pub codec: GpuCodec,
 }
 
 impl FrameOut {
@@ -85,7 +193,14 @@ impl FrameOut {
             live: Arc::new(AtomicBool::new(false)),
             on_live: None,
             limits: None,
+            gpu: None,
+            adapt: Default::default(),
         }
+    }
+
+    /// Whether frames are encoded here (pre-encoded source).
+    pub fn is_pre_encoded(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Apply `limits` to pushed frames (size) and report their rate.
@@ -98,7 +213,7 @@ impl FrameOut {
     pub fn interval(&self, default_fps: u32) -> Duration {
         match &self.limits {
             Some(l) => l.interval(),
-            None => Duration::from_secs_f64(1.0 / f64::from(default_fps.clamp(1, 60))),
+            None => Duration::from_secs_f64(1.0 / f64::from(default_fps.clamp(1, MAX_FPS))),
         }
     }
 
@@ -115,14 +230,17 @@ impl FrameOut {
 
     /// Push one I420 frame to the encoder (and maybe the preview).
     pub fn push(&self, mut buffer: I420Buffer) {
-        if let Some(l) = &self.limits {
+        if self.limits.is_some() {
             let (w, h) = (buffer.width(), buffer.height());
-            let (nw, nh) = crate::settings::capped_size(w, h, l.max_height());
+            // Height cap, and GPU encoding's own adaptation.
+            let (nw, nh) = self.target_size(w, h);
             if (nw, nh) != (w, h) && nw > 0 && nh > 0 {
                 buffer = buffer.scale(nw as i32, nh as i32);
             }
         }
-        if let Some(p) = &self.preview {
+        if let Some(p) = &self.preview
+            && p.wants_preview(self.tile)
+        {
             let now = Instant::now();
             let mut last = self.last_preview.lock();
             if last.is_none_or(|t| now.duration_since(t) >= self.preview_interval) {
@@ -131,15 +249,285 @@ impl FrameOut {
                 p.on_frame(self.tile, &buffer);
             }
         }
-        // timestamp_us = 0: libwebrtc stamps the frame with the capture time.
-        let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
-        self.source.capture_frame(&frame);
+        if let Some(g) = self.gpu {
+            self.push_encoded(g, &buffer);
+        } else {
+            // timestamp_us = 0: libwebrtc stamps the frame with the capture time.
+            let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+            self.source.capture_frame(&frame);
+        }
+        self.mark_live();
+    }
+
+    /// First frame out: report the source live (once).
+    fn mark_live(&self) {
         if !self.live.swap(true, Ordering::SeqCst)
             && let Some(f) = &self.on_live
         {
             f();
         }
     }
+
+    // ---- For capture paths that encode themselves (GPU pipeline). ----
+
+    /// The size a `w`x`h` capture is sent at (height cap, even sizes).
+    pub fn target_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let (nw, nh) = match &self.limits {
+            Some(l) => crate::settings::capped_size(w, h, l.max_height()),
+            None => (w, h),
+        };
+        let mut a = self.adapt.lock();
+        a.base = (nw, nh);
+        let (nw, nh) = if self.gpu.is_some() && self.limits.as_ref().is_some_and(|l| l.adapt_size())
+        {
+            let min_scale = (MIN_ADAPT_HEIGHT as f32 / nh.max(1) as f32).min(1.0);
+            let s = a.scale.max(min_scale);
+            ((nw as f32 * s) as u32, (nh as f32 * s) as u32)
+        } else {
+            (nw, nh)
+        };
+        ((nw & !1).max(2), (nh & !1).max(2))
+    }
+
+    /// Starting bitrate of GPU encoding (bits/s).
+    pub fn gpu_start_bitrate(&self) -> u32 {
+        self.gpu.map_or(2_500_000, |g| g.bitrate_bps)
+    }
+
+    /// Whether a viewer asked for a keyframe since the last call.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.source.take_keyframe_request()
+    }
+
+    /// The bitrate libwebrtc wants now (bits/s), if it changed.
+    /// Also steps GPU encoding's resolution adaptation ([`next_scale`]),
+    /// on every call (a steady bitrate still lets the picture grow back).
+    pub fn take_target_bitrate(&self) -> Option<u32> {
+        let new = self
+            .source
+            .take_rate_control_request()
+            .filter(|r| r.target_bitrate_bps > 0)
+            .map(|r| r.target_bitrate_bps.min(u64::from(u32::MAX)) as u32);
+        let (Some(g), Some(l)) = (self.gpu, &self.limits) else {
+            return new;
+        };
+        let mut a = self.adapt.lock();
+        if let Some(bps) = new {
+            a.target_bps = bps;
+        }
+        if !l.adapt_size() {
+            // "Keep resolution" (possibly just switched to): full size.
+            a.scale = 1.0;
+            return new;
+        }
+        let (bw, bh) = a.base;
+        let bps = a.target_bps;
+        if bw == 0 || bh == 0 || bps == 0 {
+            return new;
+        }
+        let pixels = f64::from(bw) * f64::from(bh) * f64::from(a.scale).powi(2);
+        let fps = l.max_fps().min(BPP_FPS_CAP);
+        let bpp = f64::from(bps) / (pixels * f64::from(fps));
+        let max = l.max_bitrate();
+        let share = if max > 0 {
+            f64::from(bps) / f64::from(max)
+        } else {
+            1.0
+        };
+        let next = next_scale(a.scale, bpp, share, g.codec, a.changed.elapsed());
+        let warming_up = a.started.elapsed() < WARMUP;
+        if next != a.scale && !(next < a.scale && warming_up) {
+            tracing::info!(
+                from = a.scale,
+                to = next,
+                kbps = bps / 1000,
+                max_kbps = max / 1000,
+                bpp = format!("{bpp:.3}"),
+                "GPU encoding: picture size adapted to the bitrate"
+            );
+            a.scale = next;
+            a.changed = Instant::now();
+        }
+        new
+    }
+
+    /// The codec GPU encoding uses (`None`: libwebrtc encodes).
+    pub fn gpu_codec(&self) -> Option<GpuCodec> {
+        self.gpu.map(|g| g.codec)
+    }
+
+    /// Send one encoded access unit (H.264 Annex-B or AV1 OBUs, the GPU
+    /// codec) to the pre-encoded source.
+    ///
+    /// `timestamp_us`: the frame's capture time on any steady µs clock
+    /// (libwebrtc aligns it to its own), so viewers play frames at the pace
+    /// they were captured even when the encoder hands them out unevenly.
+    pub fn send_access_unit(
+        &self,
+        data: &[u8],
+        keyframe: bool,
+        width: u32,
+        height: u32,
+        timestamp_us: i64,
+    ) {
+        use livekit::webrtc::video_frame::{
+            EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame,
+        };
+        let frame = EncodedVideoFrame {
+            codec: match self.gpu_codec() {
+                Some(GpuCodec::Av1) => EncodedVideoCodec::AV1,
+                _ => EncodedVideoCodec::H264,
+            },
+            payload: data,
+            // 0 would mean "now" (the time it left the encoder).
+            timestamp_us: timestamp_us.max(1),
+            frame_type: if keyframe {
+                EncodedFrameType::Key
+            } else {
+                EncodedFrameType::Delta
+            },
+            resolution: VideoResolution { width, height },
+            frame_metadata: None,
+        };
+        self.source.capture_encoded_frame(&frame);
+        self.mark_live();
+    }
+
+    /// Whether the preview wants a picture now ([`FrameOut::preview_nv12`]).
+    pub fn preview_due(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.wants_preview(self.tile))
+            && self
+                .last_preview
+                .lock()
+                .is_none_or(|t| t.elapsed() >= self.preview_interval)
+    }
+
+    /// Show an NV12 picture (separate Y and interleaved UV planes) in the
+    /// local preview.
+    pub fn preview_nv12(
+        &self,
+        w: u32,
+        h: u32,
+        y: &[u8],
+        y_stride: usize,
+        uv: &[u8],
+        uv_stride: usize,
+    ) {
+        let Some(p) = &self.preview else { return };
+        *self.last_preview.lock() = Some(Instant::now());
+        let mut buf = I420Buffer::new(w, h);
+        let (sy, su, sv) = buf.strides();
+        let (sy, su, sv) = (sy as usize, su as usize, sv as usize);
+        let (dy, du, dv) = buf.data_mut();
+        let (w, h) = (w as usize, h as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        for r in 0..h {
+            if let (Some(src), Some(dst)) = (
+                y.get(r * y_stride..r * y_stride + w),
+                dy.get_mut(r * sy..r * sy + w),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        for r in 0..ch {
+            let Some(src) = uv.get(r * uv_stride..r * uv_stride + cw * 2) else {
+                break;
+            };
+            for (i, px) in src.as_chunks::<2>().0.iter().enumerate() {
+                if let Some(d) = du.get_mut(r * su + i) {
+                    *d = px[0];
+                }
+                if let Some(d) = dv.get_mut(r * sv + i) {
+                    *d = px[1];
+                }
+            }
+        }
+        p.on_frame(self.tile, &buf);
+    }
+
+    /// Encode `buffer` on the GPU (encoder kept per capture thread) and
+    /// hand the access units to the pre-encoded source.
+    #[cfg(target_os = "windows")]
+    fn push_encoded(&self, g: GpuEncode, buffer: &I420Buffer) {
+        use super::hw_encoder_win::{HwEncoder, I420Planes};
+
+        struct State {
+            enc: Option<HwEncoder>,
+            failed: bool,
+            bitrate: u32,
+            epoch: Instant,
+        }
+        thread_local! {
+            static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+        }
+        STATE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let st = cell.get_or_insert_with(|| State {
+                enc: None,
+                failed: false,
+                bitrate: g.bitrate_bps,
+                epoch: Instant::now(),
+            });
+            let (w, h) = (buffer.width(), buffer.height());
+            if let Some(bps) = self.take_target_bitrate() {
+                st.bitrate = bps;
+                if let Some(e) = st.enc.as_mut() {
+                    e.set_bitrate(st.bitrate);
+                }
+            }
+            if st.enc.as_ref().is_none_or(|e| e.size() != (w, h)) && !st.failed {
+                // New or resized picture: a fresh encoder (starts with a
+                // keyframe).
+                st.enc = None;
+                let fps = self.limits.as_ref().map_or(30, |l| l.max_fps());
+                match HwEncoder::open(g.codec, w, h, fps, st.bitrate) {
+                    Ok(e) => st.enc = Some(e),
+                    Err(e) => {
+                        tracing::error!(error = %e, w, h, "GPU encoder failed to open");
+                        st.failed = true;
+                    }
+                }
+            }
+            let Some(enc) = st.enc.as_mut() else { return };
+            if self.source.take_keyframe_request() {
+                enc.request_keyframe();
+            }
+            let (sy, su, sv) = buffer.strides();
+            let (y, u, v) = buffer.data();
+            let planes = I420Planes {
+                y,
+                u,
+                v,
+                stride_y: sy as usize,
+                stride_u: su as usize,
+                stride_v: sv as usize,
+            };
+            let ts = st.epoch.elapsed().as_micros() as i64;
+            match enc.encode(&planes, ts) {
+                Ok(units) => {
+                    for au in units {
+                        self.send_access_unit(
+                            &au.data,
+                            au.keyframe,
+                            au.width,
+                            au.height,
+                            au.timestamp_us,
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "GPU encoder stopped");
+                    st.enc = None;
+                    st.failed = true;
+                }
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn push_encoded(&self, _g: GpuEncode, _buffer: &I420Buffer) {}
 
     /// Remove the preview tile (source stopped).
     pub fn end_preview(&self) {
@@ -159,6 +547,9 @@ pub struct SourceOptions<'a> {
     /// resolution by default). Fixed for the life of the source.
     pub is_screencast: bool,
     pub limits: Option<Arc<CaptureLimits>>,
+    /// Try to encode on the GPU (Windows hardware H.264); `None` = never.
+    /// Used only if a hardware encoder opens; otherwise libwebrtc encodes.
+    pub gpu_encode: Option<GpuEncode>,
 }
 
 /// Error reporting from a capture thread.
@@ -214,6 +605,7 @@ impl LocalVideo {
                 resolution,
                 is_screencast: kind == StreamKind::Screen,
                 limits: None,
+                gpu_encode: None,
             },
             preview,
             on_live,
@@ -237,8 +629,27 @@ impl LocalVideo {
             resolution,
             is_screencast,
             limits,
+            gpu_encode,
         } = opts;
-        let source = NativeVideoSource::new(resolution, is_screencast);
+        // The wanted codec, else H.264, else libwebrtc encodes.
+        let gpu = gpu_encode.and_then(|g| {
+            [g.codec, GpuCodec::H264]
+                .into_iter()
+                .find(|&c| gpu_encoder_works(c))
+                .map(|codec| GpuEncode { codec, ..g })
+        });
+        let source = if gpu.is_some() {
+            // Screen content: WebRTC then keeps probing the bandwidth while
+            // the picture is static (otherwise the estimate stays at what a
+            // still screen needs and busy moments come out blurry).
+            if kind == StreamKind::Screen {
+                NativeVideoSource::new_encoded_screencast(resolution)
+            } else {
+                NativeVideoSource::new_encoded(resolution)
+            }
+        } else {
+            NativeVideoSource::new(resolution, is_screencast)
+        };
         let factory = LkRuntime::instance();
         let track = factory
             .pc_factory()
@@ -250,6 +661,7 @@ impl LocalVideo {
         if let Some(l) = limits {
             out = out.with_limits(l);
         }
+        out.gpu = gpu;
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let out = out.clone();
@@ -258,7 +670,12 @@ impl LocalVideo {
                 .name(format!("mvid-{}-capture", kind.as_str()))
                 .spawn(move || run(out, stop))?
         };
-        tracing::info!(kind = kind.as_str(), label, "local source started");
+        tracing::info!(
+            kind = kind.as_str(),
+            label,
+            gpu_encode = gpu.is_some(),
+            "local source started"
+        );
         Ok(Self {
             kind,
             source,
@@ -289,6 +706,18 @@ impl LocalVideo {
         self.track.clone()
     }
 
+    /// Whether frames are encoded by mvid (on the GPU): senders must use
+    /// libwebrtc's pass-through encoder and negotiate
+    /// [`LocalVideo::pre_encoded_codec`].
+    pub fn is_pre_encoded(&self) -> bool {
+        self.out.is_pre_encoded()
+    }
+
+    /// The codec of mvid's own encoding, if it encodes.
+    pub fn pre_encoded_codec(&self) -> Option<Codec> {
+        self.out.gpu_codec().map(GpuCodec::codec)
+    }
+
     /// Whether the source has produced a frame.
     pub fn is_live(&self) -> bool {
         self.out.is_live()
@@ -317,6 +746,47 @@ impl Drop for LocalVideo {
     }
 }
 
+/// Whether a GPU encoder for `codec` opens on this machine (checked once per
+/// codec: a short test encoder is opened and closed). `MVID_GPU_ENCODE=0`
+/// turns GPU encoding off.
+fn gpu_encoder_works(codec: GpuCodec) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        static WORKS: [std::sync::OnceLock<bool>; 2] =
+            [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+        let slot = match codec {
+            GpuCodec::H264 => 0,
+            GpuCodec::Av1 => 1,
+        };
+        *WORKS[slot].get_or_init(|| {
+            if std::env::var("MVID_GPU_ENCODE").is_ok_and(|v| v == "0") {
+                return false;
+            }
+            // On its own thread: COM/Media Foundation must not touch the
+            // caller's (tokio) thread state.
+            std::thread::spawn(move || {
+                match super::hw_encoder_win::HwEncoder::open(codec, 640, 360, 30, 1_000_000) {
+                    Ok(e) => {
+                        tracing::info!(encoder = %e.name, ?codec, "GPU encoding available");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::info!(error = %e, ?codec, "no GPU encoder for this codec");
+                        false
+                    }
+                }
+            })
+            .join()
+            .unwrap_or(false)
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = codec;
+        false
+    }
+}
+
 /// Sleep in small steps until `deadline` or until `stop` is set. Returns
 /// false if stopped.
 pub fn sleep_until(deadline: Instant, stop: &AtomicBool) -> bool {
@@ -335,6 +805,39 @@ pub fn sleep_until(deadline: Instant, stop: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_size_adaptation_steps_with_hysteresis() {
+        let long = Duration::from_secs(10);
+        let h = GpuCodec::H264;
+        // Network-limited and starved: 25 % smaller, not below the floor.
+        assert_eq!(next_scale(1.0, 0.01, 0.3, h, long), 0.75);
+        assert_eq!(next_scale(0.3, 0.01, 0.3, h, long), MIN_SCALE);
+        // At (or near) the configured maximum the settings decide: no
+        // shrinking however few bits per pixel that is.
+        assert_eq!(next_scale(1.0, 0.005, 1.0, h, long), 1.0);
+        assert_eq!(next_scale(1.0, 0.005, 0.7, h, long), 1.0);
+        // ... and a shrunk picture grows back once the bitrate recovers.
+        assert_eq!(next_scale(0.5, 0.005, 0.9, h, long), 0.6666667);
+        // Too soon after a change: wait.
+        assert_eq!(next_scale(1.0, 0.01, 0.3, h, Duration::from_secs(1)), 1.0);
+        assert_eq!(next_scale(0.75, 0.5, 0.3, h, Duration::from_secs(3)), 0.75);
+        // Plenty: back up, never above full size.
+        assert_eq!(next_scale(0.75, 0.5, 0.3, h, long), 1.0);
+        assert_eq!(next_scale(1.0, 0.5, 0.3, h, long), 1.0);
+        // In between: stay (AV1 needs fewer bits).
+        assert_eq!(next_scale(0.75, 0.03, 0.3, h, long), 0.75);
+        assert_eq!(next_scale(0.75, 0.02, 0.3, GpuCodec::Av1, long), 0.75);
+        // One step up lowers bpp by 0.75^2: just over the high threshold
+        // stays above the low one (no ping-pong).
+        let up = 0.75 * 0.75;
+        assert_eq!(next_scale(0.75, 0.0501 * up, 0.3, h, long), 0.75);
+        assert_eq!(
+            next_scale(0.75, 0.0301 * up, 0.3, GpuCodec::Av1, long),
+            0.75
+        );
+    }
+
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]

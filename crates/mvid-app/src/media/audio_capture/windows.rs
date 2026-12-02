@@ -8,8 +8,10 @@
 //!   Mumble (Toolhelp32 parent walk with a creation-time check against PID
 //!   reuse), `CaptureControl::set_self_excluded(false)` is called before the
 //!   first push and core suppresses local playback while the share runs.
-//! * `AppTrees` cannot occur (Windows shares whole screens only):
-//!   `Unsupported`.
+//! * `AppTrees { pids: [app], exclude }` (one window shared, mvid's picker):
+//!   `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` on the window's
+//!   process: only that program (and its child processes) is heard. Refused
+//!   if Mumble runs inside that tree.
 //! * 48 kHz float stereo with `AUTOCONVERTPCM`; an event-driven capture
 //!   thread (COM MTA) with a 10 ms wait timeout; silent packets become
 //!   `push_silence`. Nothing arrives while nothing plays; the pump fills
@@ -19,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -35,8 +38,10 @@ use ::windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Vtbl,
-    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX,
 };
 use ::windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use ::windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -181,37 +186,44 @@ impl Completion {
 ///
 /// # Safety
 /// COM must be initialised on this thread.
-unsafe fn activate_excluding(pid: u32) -> ::windows::core::Result<IAudioClient> {
+unsafe fn activate(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> ::windows::core::Result<IAudioClient> {
     // SAFETY (whole block): documented WASAPI calls; `params` outlives the
-    // activation, and the PROPVARIANT only borrows it (no PropVariantClear).
+    // activation (leaked if it does not complete), and the PROPVARIANT only
+    // borrows it.
     unsafe {
         let event = Arc::new(OwnedHandle(CreateEventW(None, false, false, None)?));
-        let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: mode,
                 },
             },
-        };
-        let mut pv = PROPVARIANT::default();
+        });
+        // `windows`' PROPVARIANT clears itself on drop (PropVariantClear),
+        // which for VT_BLOB would CoTaskMemFree `pBlobData`: a pointer to
+        // `params`, which COM did not allocate: heap corruption (0xc0000374).
+        // Never drop it.
+        let mut pv = ManuallyDrop::new(PROPVARIANT::default());
         {
             let inner = &mut pv.Anonymous.Anonymous;
             inner.vt = VT_BLOB;
             inner.Anonymous.blob = BLOB {
                 cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                pBlobData: &params as *const AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
+                pBlobData: &*params as *const AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
             };
         }
         let handler = Completion::new_handler(event.clone());
         let op = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&pv as *const PROPVARIANT),
+            Some(&*pv as *const PROPVARIANT),
             &handler,
         )?;
         if WaitForSingleObject(event.0, 5_000) != WAIT_OBJECT_0 {
+            // The activation may still read `params` later: keep it alive.
+            let _ = Box::leak(params);
             return Err(::windows::core::Error::from_hresult(
                 ::windows::Win32::Foundation::E_FAIL,
             ));
@@ -248,10 +260,10 @@ struct Capture {
 
 /// # Safety
 /// COM must be initialised on this thread.
-unsafe fn open(pid: u32) -> ::windows::core::Result<Capture> {
+unsafe fn open(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> ::windows::core::Result<Capture> {
     // SAFETY: documented WASAPI sequence on this (MTA) thread.
     unsafe {
-        let client = activate_excluding(pid)?;
+        let client = activate(pid, mode)?;
         let fmt = float_stereo_48k();
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -372,7 +384,8 @@ impl Drop for WinBackend {
 }
 
 fn capture_thread(
-    exclude_pid: u32,
+    root: u32,
+    mode: PROCESS_LOOPBACK_MODE,
     mut sink: CaptureSink,
     ctl: CaptureControl,
     stop: Arc<AtomicBool>,
@@ -385,7 +398,7 @@ fn capture_thread(
     {
         // SAFETY: COM initialised on this thread (or already initialised in
         // a compatible mode; failures surface from the calls below).
-        let cap = match unsafe { open(exclude_pid) } {
+        let cap = match unsafe { open(root, mode) } {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "WASAPI process loopback unavailable");
@@ -426,12 +439,45 @@ pub(super) fn start(
     target: &AudioCaptureTarget,
     sink: CaptureSink,
 ) -> Result<Box<dyn CaptureBackend>, CaptureError> {
-    let pids = match target {
-        AudioCaptureTarget::WholeSystemExcept { pids } => pids.clone(),
-        AudioCaptureTarget::AppTrees { .. } => {
-            return Err(CaptureError::Unsupported(
-                "Sharing one application's audio is not supported on Windows.".into(),
-            ));
+    let self_pid = std::process::id();
+    let (root, mode, self_excluded) = match target {
+        AudioCaptureTarget::WholeSystemExcept { pids } => {
+            // pids = [mumble, self] (target_for); exclude the first tree that
+            // is not ourselves, then check whether we are inside it.
+            let root = pids
+                .iter()
+                .copied()
+                .find(|p| *p != self_pid && *p != 0)
+                .unwrap_or(self_pid);
+            let self_excluded = root == self_pid || in_tree(self_pid, root);
+            (
+                root,
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                self_excluded,
+            )
+        }
+        AudioCaptureTarget::AppTrees { pids, exclude } => {
+            // One shared window: only its program's process tree. The API
+            // takes one tree; a window has one owning process.
+            let Some(&root) = pids.first() else {
+                return Err(CaptureError::Unsupported(
+                    "This window's audio is not shared.".into(),
+                ));
+            };
+            // Mumble started by the shared program would be captured too.
+            if exclude
+                .iter()
+                .any(|&p| p != self_pid && p != 0 && in_tree(p, root))
+            {
+                return Err(CaptureError::Unsupported(
+                    "This window's audio is not shared: its program also runs Mumble.".into(),
+                ));
+            }
+            (
+                root,
+                PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                !in_tree(self_pid, root),
+            )
         }
         AudioCaptureTarget::TestTone => {
             return Err(CaptureError::Other(
@@ -439,20 +485,17 @@ pub(super) fn start(
             ));
         }
     };
-    let self_pid = std::process::id();
-    // pids = [mumble, self] (target_for); exclude the first tree that is not
-    // ourselves, then check whether we are inside it.
-    let root = pids
-        .iter()
-        .copied()
-        .find(|p| *p != self_pid && *p != 0)
-        .unwrap_or(self_pid);
+    let include = mode == PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
     let ctl = sink.control();
-    let self_excluded = root == self_pid || in_tree(self_pid, root);
     // Before the first push (CaptureControl contract).
     ctl.set_sample_rate(RATE);
     ctl.set_self_excluded(self_excluded);
-    tracing::info!(root, self_excluded, "screen audio: WASAPI process loopback");
+    tracing::info!(
+        root,
+        include,
+        self_excluded,
+        "screen audio: WASAPI process loopback"
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -461,7 +504,7 @@ pub(super) fn start(
         let ctl = ctl.clone();
         std::thread::Builder::new()
             .name("mvid-wasapi-loopback".into())
-            .spawn(move || capture_thread(root, sink, ctl, stop, ready_tx))
+            .spawn(move || capture_thread(root, mode, sink, ctl, stop, ready_tx))
             .map_err(|e| CaptureError::Other(format!("screen audio thread: {e}")))?
     };
     let backend = WinBackend {

@@ -3017,8 +3017,6 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6e26fa08edbea52912e9cdf49703a0f6a1ca220bd2e355212d8d76103fe2c8"
 dependencies = [
  "cxx",
  "glib",
@@ -3471,6 +3469,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "parking_lot",
+ "raw-window-handle",
  "reqwest 0.12.28",
  "rtrb 0.4.1",
  "serde",

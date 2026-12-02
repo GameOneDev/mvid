@@ -132,6 +132,51 @@ impl Degradation {
     }
 }
 
+/// The codec of GPU encoding (Windows hardware encoders).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum GpuCodec {
+    /// Every GPU encoder has it; cheapest to decode.
+    #[default]
+    H264,
+    /// Better picture at the same bitrate; needs an AV1 encoder (NVIDIA RTX
+    /// 40+, AMD RX 7000+, Intel Arc). Viewers decode it in software.
+    Av1,
+}
+
+/// Which codec GPU encoding tries first for the codec list `prefs` (the
+/// other one is the fallback): AV1, unless H.264 is placed above it.
+///
+/// The list also drives libwebrtc's CPU encoding, whose AV1 (libaom) is far
+/// too slow for screen sharing, so the defaults keep VP9 first and AV1 is
+/// preferred here instead.
+pub fn gpu_codec(prefs: &[Codec]) -> GpuCodec {
+    let pos = |c: Codec| prefs.iter().position(|x| *x == c);
+    match (pos(Codec::Av1), pos(Codec::H264)) {
+        (Some(a), Some(h)) if h < a => GpuCodec::H264,
+        (None, Some(_)) => GpuCodec::H264,
+        _ => GpuCodec::Av1,
+    }
+}
+
+impl GpuCodec {
+    /// Whether `c` can be encoded on the GPU.
+    pub fn from_codec(c: Codec) -> Option<GpuCodec> {
+        match c {
+            Codec::H264 => Some(GpuCodec::H264),
+            Codec::Av1 => Some(GpuCodec::Av1),
+            _ => None,
+        }
+    }
+
+    /// The RTP codec it is sent as.
+    pub fn codec(self) -> Codec {
+        match self {
+            GpuCodec::H264 => Codec::H264,
+            GpuCodec::Av1 => Codec::Av1,
+        }
+    }
+}
+
 /// Video codecs the settings can prefer.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -246,6 +291,19 @@ pub const MIN_HEIGHT: u32 = 144;
 pub const MAX_HEIGHT: u32 = 2160;
 pub const MIN_KBPS: u32 = 100;
 pub const MAX_KBPS: u32 = 20_000;
+/// Choices of [`VideoSettings::watch_buffer_ms`].
+pub const WATCH_BUFFERS_MS: [u32; 5] = [0, 100, 250, 500, 1000];
+/// Upper bound of [`VideoSettings::watch_buffer_ms`] (WebRTC allows 4 s).
+pub const MAX_WATCH_BUFFER_MS: u32 = 2000;
+
+/// [`VideoSettings::watch_buffer_ms`] as WebRTC's minimum jitter-buffer
+/// delay (`None`: its own adaptive minimum).
+pub fn watch_buffer_seconds(ms: u32) -> Option<f64> {
+    (ms > 0).then(|| f64::from(ms.min(MAX_WATCH_BUFFER_MS)) / 1000.0)
+}
+
+/// Highest frame rate a stream can be set to (high-refresh monitors).
+pub const MAX_FPS: u32 = 360;
 
 impl StreamParams {
     /// Clamp into sane ranges; drop duplicate codecs; never no codec.
@@ -253,7 +311,7 @@ impl StreamParams {
         if self.max_height != 0 {
             self.max_height = self.max_height.clamp(MIN_HEIGHT, MAX_HEIGHT) & !1;
         }
-        self.max_fps = self.max_fps.clamp(1, 60);
+        self.max_fps = self.max_fps.clamp(1, MAX_FPS);
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(MIN_KBPS, MAX_KBPS);
         let mut seen = Vec::new();
         self.codecs.retain(|c| {
@@ -312,6 +370,14 @@ pub struct VideoSettings {
     /// except Mumble and mvid; one app/window: only that app). Camera
     /// shares never carry computer audio. Applies from the next share.
     pub share_audio: bool,
+    /// Encode screen shares with the GPU's encoder where mvid has one
+    /// (Windows: Media Foundation; codec: [`gpu_codec`] of the screen's
+    /// codec list). Applies from the next share.
+    pub gpu_encode: bool,
+    /// Extra receive buffering while watching, in ms (0: WebRTC's adaptive
+    /// minimum, the lowest delay). Smooths network hiccups at the cost of
+    /// that much more delay; applies at once.
+    pub watch_buffer_ms: u32,
 }
 
 impl Default for VideoSettings {
@@ -329,6 +395,8 @@ impl Default for VideoSettings {
             show_stats_all: false,
             keep_screen_awake: true,
             share_audio: true,
+            gpu_encode: true,
+            watch_buffer_ms: 0,
         }
     }
 }
@@ -363,6 +431,8 @@ struct RawVideoSettings {
     show_stats_all: bool,
     keep_screen_awake: bool,
     share_audio: bool,
+    gpu_encode: bool,
+    watch_buffer_ms: u32,
 }
 
 impl Default for RawVideoSettings {
@@ -375,6 +445,8 @@ impl Default for RawVideoSettings {
             show_stats_all: d.show_stats_all,
             keep_screen_awake: d.keep_screen_awake,
             share_audio: d.share_audio,
+            gpu_encode: d.gpu_encode,
+            watch_buffer_ms: d.watch_buffer_ms,
         }
     }
 }
@@ -404,6 +476,8 @@ impl From<RawVideoSettings> for VideoSettings {
             show_stats_all: r.show_stats_all,
             keep_screen_awake: r.keep_screen_awake,
             share_audio: r.share_audio,
+            gpu_encode: r.gpu_encode,
+            watch_buffer_ms: r.watch_buffer_ms.min(MAX_WATCH_BUFFER_MS),
         }
     }
 }
@@ -468,7 +542,7 @@ impl VideoSettings {
     }
 
     /// "Reset to defaults": every stream back to Auto. The screen content
-    /// choice and "share computer audio" (simple-view settings), the stats
+    /// choice, "share computer audio" and GPU encoding, the stats
     /// overlay switch and "keep the screen awake" (display preferences) are
     /// kept.
     pub fn reset_quality(&mut self) {
@@ -477,6 +551,8 @@ impl VideoSettings {
             show_stats_all: self.show_stats_all,
             keep_screen_awake: self.keep_screen_awake,
             share_audio: self.share_audio,
+            gpu_encode: self.gpu_encode,
+            watch_buffer_ms: self.watch_buffer_ms,
             ..VideoSettings::default()
         };
         // Custom values start from Auto for the kept content.
@@ -486,6 +562,7 @@ impl VideoSettings {
     pub fn sanitized(mut self) -> Self {
         self.screen.custom = self.screen.custom.sanitized();
         self.camera.custom = self.camera.custom.sanitized();
+        self.watch_buffer_ms = self.watch_buffer_ms.min(MAX_WATCH_BUFFER_MS);
         self
     }
 }
@@ -622,6 +699,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watch_buffer_maps_to_webrtc_seconds() {
+        assert_eq!(watch_buffer_seconds(0), None);
+        assert_eq!(watch_buffer_seconds(250), Some(0.25));
+        assert_eq!(watch_buffer_seconds(60_000), Some(2.0));
+        let v = VideoSettings {
+            watch_buffer_ms: 9999,
+            ..VideoSettings::default()
+        }
+        .sanitized();
+        assert_eq!(v.watch_buffer_ms, MAX_WATCH_BUFFER_MS);
+    }
+
+    #[test]
+    fn gpu_codec_prefers_av1_unless_h264_is_above() {
+        use Codec::*;
+        assert_eq!(gpu_codec(&[Vp9, Vp8]), GpuCodec::Av1);
+        assert_eq!(gpu_codec(&[Av1, Vp9, Vp8, H264]), GpuCodec::Av1);
+        assert_eq!(gpu_codec(&[Vp9, Av1, H264]), GpuCodec::Av1);
+        assert_eq!(gpu_codec(&[Vp9, H264, Vp8, Av1]), GpuCodec::H264);
+        assert_eq!(gpu_codec(&[H264]), GpuCodec::H264);
+        assert_eq!(GpuCodec::from_codec(Vp9), None);
+        assert_eq!(GpuCodec::from_codec(Av1), Some(GpuCodec::Av1));
+    }
+
+    #[test]
     fn presets_match_the_documented_table() {
         let s = |q, c| preset(StreamKind::Screen, q, c);
         let auto = s(Quality::Auto, ScreenContent::Text);
@@ -726,7 +828,7 @@ mod tests {
         p.codecs.clear();
         v.set_params(StreamKind::Screen, p);
         let e = v.effective(StreamKind::Screen);
-        assert_eq!(e.max_fps, 60);
+        assert_eq!(e.max_fps, MAX_FPS);
         assert_eq!(e.codecs, vec![Codec::Vp8]);
     }
 
@@ -762,6 +864,7 @@ mod tests {
             screen_content: ScreenContent::Motion,
             keep_screen_awake: false,
             share_audio: false,
+            gpu_encode: false,
             ..VideoSettings::default()
         };
         v.set_quality(StreamKind::Screen, Quality::Best);
@@ -772,6 +875,7 @@ mod tests {
         assert!(v.show_stats_all);
         assert!(!v.keep_screen_awake);
         assert!(!v.share_audio);
+        assert!(!v.gpu_encode);
         assert_eq!(v.screen_content, ScreenContent::Motion);
         assert_eq!(v.screen.quality, Quality::Auto);
         assert_eq!(v.camera.quality, Quality::Auto);

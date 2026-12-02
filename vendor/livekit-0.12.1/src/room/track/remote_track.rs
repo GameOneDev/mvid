@@ -46,6 +46,25 @@ impl RemoteTrack {
     }
 }
 
+impl RemoteTrack {
+    /// mvid patch: minimum receive buffering of this track (WebRTC
+    /// `jitterBufferTarget`), in seconds; `None` = WebRTC's adaptive minimum.
+    pub fn set_jitter_buffer_minimum_delay(&self, delay_seconds: Option<f64>) {
+        match self {
+            Self::Audio(track) => track.set_jitter_buffer_minimum_delay(delay_seconds),
+            Self::Video(track) => track.set_jitter_buffer_minimum_delay(delay_seconds),
+        }
+    }
+}
+
+/// mvid patch: see [`RemoteTrack::set_jitter_buffer_minimum_delay`].
+pub(super) fn set_jitter_buffer_minimum_delay(inner: &Arc<TrackInner>, delay_seconds: Option<f64>) {
+    let transceiver = inner.info.read().transceiver.clone();
+    if let Some(transceiver) = transceiver {
+        transceiver.receiver().set_jitter_buffer_minimum_delay(delay_seconds);
+    }
+}
+
 pub(super) async fn get_stats(inner: &Arc<TrackInner>) -> RoomResult<Vec<RtcStats>> {
     let transceiver = inner.info.read().transceiver.clone();
     let Some(transceiver) = transceiver.as_ref() else {

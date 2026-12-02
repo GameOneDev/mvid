@@ -75,6 +75,50 @@ struct AudioSlot {
     closed: bool,
 }
 
+/// Keep libwebrtc's audio path alive for the whole run (call before any
+/// peer connection is made; later calls do nothing).
+///
+/// The bundled libwebrtc reference-counts its media engine per peer
+/// connection: the last connection closing calls `WebRtcVoiceEngine::
+/// Terminate`, which shuts down livekit's synthetic audio device (the thread
+/// that pulls received audio out of the jitter buffers every 10 ms). The
+/// next connection's `Init` does not bring it back (livekit's `AdmProxy::Init`
+/// is a no-op), so every stream after the first decoded nothing until the app
+/// restarted (stats: "silent"; libwebrtc: "Packet buffer flushed").
+///
+/// Holding one idle, never-negotiated peer connection keeps the engine
+/// referenced, so it is never terminated. Holding the `LkRuntime` here also
+/// makes every `LkRuntime::instance()` (P2P, SFU rooms, tracks) share this
+/// one factory instead of creating short-lived ones.
+pub fn keep_media_engine() {
+    struct Keep {
+        _runtime: Arc<LkRuntime>,
+        _idle: Option<PeerConnection>,
+    }
+    // SAFETY: libwebrtc objects are thread-safe ref-counted handles; these
+    // are only held, never used.
+    unsafe impl Send for Keep {}
+    unsafe impl Sync for Keep {}
+    static KEEP: std::sync::OnceLock<Keep> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| {
+        let runtime = LkRuntime::instance();
+        let idle = match runtime
+            .pc_factory()
+            .create_peer_connection(RtcConfiguration::default())
+        {
+            Ok(pc) => Some(pc),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not keep libwebrtc's audio engine alive");
+                None
+            }
+        };
+        Keep {
+            _runtime: runtime,
+            _idle: idle,
+        }
+    });
+}
+
 /// Codecs the local libwebrtc factory can encode.
 pub fn encodable_codecs() -> Vec<Codec> {
     let mut v: Vec<Codec> = LkRuntime::instance()
@@ -204,6 +248,11 @@ pub struct RtcBackend {
     events: mpsc::UnboundedSender<BackendEvent>,
     sink: Arc<dyn FrameSink>,
     tracks: HashMap<StreamKind, RtcVideoTrack>,
+    /// Local kinds whose track carries mvid's own encoding (GPU), with its
+    /// codec: their senders use the pass-through encoder and negotiate it.
+    pre_encoded: HashMap<StreamKind, Codec>,
+    /// Extra receive buffering ([`RtcBackend::set_receive_buffer`]).
+    recv_buffer: Option<f64>,
     /// Computer audio sent with screen shares (added to every new screen
     /// session while set).
     audio_track: Option<RtcAudioTrack>,
@@ -231,6 +280,7 @@ impl RtcBackend {
         events: mpsc::UnboundedSender<BackendEvent>,
         sink: Arc<dyn FrameSink>,
     ) -> Self {
+        keep_media_engine();
         Self {
             factory: LkRuntime::instance().pc_factory().clone(),
             settings,
@@ -238,6 +288,8 @@ impl RtcBackend {
             events,
             sink,
             tracks: HashMap::new(),
+            pre_encoded: Default::default(),
+            recv_buffer: None,
             audio_track: None,
             playback: None,
             peers: HashMap::new(),
@@ -275,7 +327,13 @@ impl RtcBackend {
             {
                 tracing::debug!(?key, error = %e, "live encoder change failed");
             }
-            if let Err(e) = peer.pc.set_bitrate(bitrate_settings(&params)) {
+            // No start value: that would reset the running bandwidth
+            // estimate to it.
+            let live = BitrateSettings {
+                start_bitrate_bps: None,
+                ..bitrate_settings(&params)
+            };
+            if let Err(e) = peer.pc.set_bitrate(live) {
                 tracing::debug!(?key, error = %e, "set_bitrate failed");
             }
         }
@@ -340,6 +398,34 @@ impl RtcBackend {
             }
             None => {
                 self.tracks.remove(&kind);
+            }
+        }
+    }
+
+    /// The codec the local track of `kind` is pre-encoded in, `None` when
+    /// libwebrtc encodes it (applies to new sessions; set together with
+    /// [`RtcBackend::set_local_track`]).
+    pub fn set_local_pre_encoded(&mut self, kind: StreamKind, codec: Option<Codec>) {
+        match codec {
+            Some(c) => {
+                self.pre_encoded.insert(kind, c);
+            }
+            None => {
+                self.pre_encoded.remove(&kind);
+            }
+        }
+    }
+
+    /// Extra receive buffering of watched streams (seconds; `None`: WebRTC's
+    /// adaptive minimum): running viewer connections now, new ones when they
+    /// start.
+    pub fn set_receive_buffer(&mut self, seconds: Option<f64>) {
+        self.recv_buffer = seconds;
+        for (key, peer) in &self.peers {
+            if key.role == Role::Viewer {
+                for r in peer.pc.receivers() {
+                    r.set_jitter_buffer_minimum_delay(seconds);
+                }
             }
         }
     }
@@ -541,6 +627,10 @@ impl PeerBackend for RtcBackend {
         debug_assert_eq!(key.role, Role::Sharer);
         let kind = stream.kind;
         // Our own track and computer audio, or a relay hub's.
+        let pre_encoded = match stream.origin {
+            Owner::Local => self.pre_encoded.get(&kind).copied(),
+            Owner::Remote(_) => None,
+        };
         let (track, audio_track, relay_of, fixed) = match stream.origin {
             Owner::Local => {
                 let Some(track) = self.tracks.get(&kind).cloned() else {
@@ -586,7 +676,13 @@ impl PeerBackend for RtcBackend {
         let params = fixed.clone().unwrap_or_else(|| self.send_params(kind));
         // Codec preference: the viewer's answer picks the first one it can
         // decode, so "VP9, else VP8" happens per viewer by itself.
-        let order = order_codecs(&params.codecs, &self.encodable);
+        let order = if let Some(codec) = pre_encoded {
+            // Our GPU encoder makes one codec; libwebrtc forwards it.
+            sender.set_video_encoder_backend(VideoEncoderBackend::PreEncoded);
+            vec![codec]
+        } else {
+            order_codecs(&params.codecs, &self.encodable)
+        };
         self.set_codec_preferences(&pc, &order);
         if let Err(e) = pc.set_bitrate(bitrate_settings(&params)) {
             tracing::debug!(error = %e, "set_bitrate failed");
@@ -668,34 +764,39 @@ impl PeerBackend for RtcBackend {
             let readers = readers.clone();
             let playback = self.playback.clone();
             let audio_id = audio_id.clone();
-            pc.on_track(Some(Box::new(move |ev: TrackEvent| match ev.track {
-                MediaStreamTrack::Video(track) => {
-                    tracing::info!(?key, "remote video track");
-                    let t = handle.spawn(read_track_tapped(
-                        track,
-                        tile,
-                        sink.clone(),
-                        Some(tap.clone()),
-                    ));
-                    readers.lock().push(t);
-                }
-                MediaStreamTrack::Audio(track) => {
-                    if kind != StreamKind::Screen {
-                        return;
+            let recv_buffer = self.recv_buffer;
+            pc.on_track(Some(Box::new(move |ev: TrackEvent| {
+                // Extra receive buffering (smoother, more delay).
+                ev.receiver.set_jitter_buffer_minimum_delay(recv_buffer);
+                match ev.track {
+                    MediaStreamTrack::Video(track) => {
+                        tracing::info!(?key, "remote video track");
+                        let t = handle.spawn(read_track_tapped(
+                            track,
+                            tile,
+                            sink.clone(),
+                            Some(tap.clone()),
+                        ));
+                        readers.lock().push(t);
                     }
-                    tracing::info!(?key, "remote screen audio track");
-                    // Relayed on (if we relay this stream).
-                    tap.set_audio_track(track.clone(), &handle);
-                    let Some(p) = &playback else { return };
-                    let mut slot = audio_id.lock();
-                    if slot.closed {
-                        return;
-                    }
-                    // `add` spawns the reader on the runtime.
-                    let _guard = handle.enter();
-                    let id = p.add(tile, track);
-                    if let Some(old) = slot.id.replace(id) {
-                        p.remove_if(tile, old);
+                    MediaStreamTrack::Audio(track) => {
+                        if kind != StreamKind::Screen {
+                            return;
+                        }
+                        tracing::info!(?key, "remote screen audio track");
+                        // Relayed on (if we relay this stream).
+                        tap.set_audio_track(track.clone(), &handle);
+                        let Some(p) = &playback else { return };
+                        let mut slot = audio_id.lock();
+                        if slot.closed {
+                            return;
+                        }
+                        // `add` spawns the reader on the runtime.
+                        let _guard = handle.enter();
+                        let id = p.add(tile, track);
+                        if let Some(old) = slot.id.replace(id) {
+                            p.remove_if(tile, old);
+                        }
                     }
                 }
             })));

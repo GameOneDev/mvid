@@ -38,7 +38,7 @@ Silicon and Intel, including the Intel build of Mumble running under Rosetta).
 | OS | Install |
 |---|---|
 | macOS 12.3+ | Open `mvid-<version>-macos.zip` and move **mvid.app** to **Applications** (or `~/Applications`). |
-| Windows 10/11 | Run `mvid-app-<version>-setup.exe` (no admin rights needed), or unpack the portable zip. Screen sharing captures the primary screen only. |
+| Windows 10/11 | Run `mvid-app-<version>-setup.exe` (no admin rights needed), or unpack the portable zip. **Share screen** opens mvid's picker: any screen or one window, with previews. |
 | Linux | Unpack `mvid-app-<version>-linux-x86_64.tar.gz` and put `mvid-app` on your `PATH`, e.g. `~/.local/bin/mvid-app` (that is where "start with Mumble" looks). Needs glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 or later); otherwise build from source. |
 
 **How the app finds Mumble.** While Mumble runs with the plugin enabled, the
@@ -118,14 +118,18 @@ share. That is normal.
   **Camera**. When you share your screen, the people in your channel see
   "Alice started sharing their screen." in Mumble's chat log (with "Start the
   mvid app to watch" added for people whose app is not running).
+  While the mvid window is in the background, your own preview pauses (the
+  tile says you are streaming; stats stay visible); the stream itself and
+  other people's videos go on.
 - **Computer audio.** A screen share includes the sound your computer plays,
   (turn it off with **⚙ Settings → Share computer audio when
   sharing my screen**):
   - sharing a **whole screen**: everything your computer plays, **except
     Mumble** (nobody hears their own voice back) **and mvid itself** (the
     streams you watch are not sent back);
-  - sharing **one window or app** (macOS 15.2 or later): only that app's
-    sound;
+  - sharing **one window or app** (macOS 15.2 or later, or Windows with
+    mvid's picker): only that app's sound (on Windows: the window's program
+    and the processes it started);
   - a **camera** never carries computer audio.
   The roster and the video tile show 🔊 next to a screen share that has
   audio. If sound cannot be shared (older system, permission blocked, an
@@ -136,7 +140,9 @@ share. That is normal.
   received from the server) only while you actually watch. Click a tile to
   enlarge it. The sound of a screen share plays through mvid while you
   watch it and stops when you stop watching; right-click the video for
-  **Mute stream audio** and **Volume** (0–200 %, kept until you close mvid).
+  **Mute stream audio** and **Volume** (0–200 %, kept until you close mvid;
+  the slider follows loudness: 50 % is about -18 dB, 5 % nearly silent,
+  above 100 % it amplifies up to 2x).
 - **Video stats.** Right-click a video (yours or someone else's) and choose
   **Show video stats**: a small overlay shows resolution and frame rate,
   bitrate, codec, packet loss, jitter, ping (round trip to the server in SFU mode, to the other person in P2P; "<1 ms" on a local network), dropped frames, the
@@ -171,7 +177,27 @@ right-click menu of a video). Changes apply at once and are saved.
   [Computer audio](#use). Turning it off stops the sound of a running share
   at once (the picture goes on); turning it on applies the next time you
   share.
+- **Encode my screen on the graphics card** (Windows, on by default): screen
+  shares are captured, converted and encoded as H.264 on the GPU (NVIDIA,
+  AMD or Intel hardware encoder) instead of the processor, which allows high
+  frame rates at large sizes. Without a usable hardware encoder mvid encodes
+  on the processor as before. Applies the next time you share.
+  It uses **AV1** when the GPU has an AV1 encoder (NVIDIA RTX 40, AMD RX
+  7000, Intel Arc or newer; sharper at the same bitrate), otherwise
+  **H.264**. Put H.264 above AV1 in the screen's codec list (**Advanced**,
+  marked **GPU**) to prefer it; viewers decode AV1 on the processor, which
+  costs them more at very high frame rates.
+  When short of bandwidth (and that setting is not **Keep resolution**) it
+  lowers the picture size only while the connection holds the bitrate well
+  under your maximum, and returns to full size once it recovers; at your
+  maximum bitrate your size and frame rate settings are kept.
+  `MVID_GPU_ENCODE=0` in mvid's environment turns it off;
+  `MVID_SCREEN_CAPTURE=webrtc` forces the older screen capture.
 - **Which camera** to use (by name; **↻** looks again after plugging one in).
+- **Extra buffering** (while watching; off by default): holds received
+  video and sound 100 ms to 1 s longer before showing it, so short network
+  hiccups do not show as stutter, at the cost of that much more delay.
+  Applies at once, to direct and video-bridge streams.
 - **Keep screen awake while watching** (on by default): while somebody
   else's video is on screen, the display does not dim, sleep, start the
   screensaver or lock for inactivity, like in other video players. Your own
@@ -217,7 +243,8 @@ VP8; cameras use VP8. Text keeps the resolution and drops frames when the
 network is short; motion and the camera keep the frame rate and lower the
 resolution instead.
 
-**Advanced** (collapsed): per stream the maximum resolution, frame rate and
+**Advanced** (collapsed): per stream the maximum resolution, frame rate (up
+to 360 fps) and
 bitrate, the codec order (only codecs this computer can encode are listed),
 what to give up first when short of bandwidth, and simulcast (server mode
 only: several sizes at once, so the server can give each viewer what their
@@ -227,7 +254,9 @@ again); **Reset quality settings to defaults** puts both streams back to
 Auto and keeps the text/motion choice, the stats switch and "keep screen
 awake". Also there: stats on
 all videos, the STUN/TURN servers for direct connections, and the log level
-(`RUST_LOG`, if set, wins).
+(`RUST_LOG`, if set, wins). The app writes its log to the terminal it was started from;
+on Windows it opens no console window of its own, so to read the log start
+`mvid-app.exe` from Command Prompt or PowerShell.
 
 These are upper limits, not fixed values: WebRTC adapts the bitrate to your
 connection all the time (variable bitrate) and lowers resolution or frame
@@ -386,9 +415,10 @@ pass it on to further viewers, like a small tree rooted at the sharer:
   Server mode can fall back to TCP or TURN if the admin set that up.
 - **Computer audio** needs macOS 14.2 or later (one window's or app's sound:
   macOS 15.2 or later), Windows 11 or Windows 10 build 20348 or later, or on
-  Linux PulseAudio or PipeWire (with pipewire-pulse). On Windows and Linux
-  mvid always shares a whole screen, so the whole computer's sound (minus
-  Mumble and mvid) goes with it.
+  Linux PulseAudio or PipeWire (with pipewire-pulse). On Linux mvid always
+  shares a whole screen, so the whole computer's sound (minus Mumble and
+  mvid) goes with it. On Windows, sharing one window shares only its
+  program's sound; closing that window ends the share.
 - **Safari windows (macOS):** Safari plays its sound from a separate system
   process, so sharing only a Safari window shares no sound. Share the whole
   screen instead.
@@ -425,7 +455,8 @@ Useful keys:
   records that the "Help others watch this stream?" question was answered.
 - `[video]`: what the settings window edits (`screen_content`,
   `show_stats_all`, `keep_screen_awake` (default `true`), `share_audio`
-  (default `true`), and per stream `[video.screen]` / `[video.camera]` with
+  (default `true`), `gpu_encode` (default `true`, Windows), `watch_buffer_ms` (default `0` =
+  off, up to `2000`), and per stream `[video.screen]` / `[video.camera]` with
   `quality = "auto" | "data_saver" | "balanced" | "best" | "custom"` and the
   `custom` values `max_height` (0 = as captured), `max_fps`,
   `max_bitrate_kbps`, `codecs`, `degradation`, `simulcast`). Older files with

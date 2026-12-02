@@ -433,14 +433,28 @@ pub fn check_version_output(
 
 fn run_version(exe: &Path, timeout: Duration) -> Result<String, String> {
     use std::io::Read;
-    let mut child = Command::new(exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("The new version does not start here ({e}); not installing."))?;
     let start = Instant::now();
+    let mut child = loop {
+        let spawned = Command::new(exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            // ETXTBSY: a process forked elsewhere in this one (another
+            // thread) still holds the just-written file open for writing
+            // until it execs; that clears within milliseconds.
+            Err(e) if e.raw_os_error() == Some(26) && cfg!(unix) && start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => {
+                break r.map_err(|e| {
+                    format!("The new version does not start here ({e}); not installing.")
+                })?;
+            }
+        }
+    };
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,

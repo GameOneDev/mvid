@@ -1,5 +1,12 @@
 //! mvid-app entry point.
 
+// Windows release builds are GUI programs: no console window opens when the
+// app is started from the Start menu, a shortcut or a mvid:// link (the
+// Mumble plugin already starts it without one). Started from a terminal,
+// it attaches to that terminal for its log ([`attach_parent_console`]).
+// Debug builds (tests, development) stay console programs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -10,7 +17,28 @@ use mvid_app::single_instance::{self, Instance};
 use mvid_proto::launch::LaunchTarget;
 use tokio::sync::mpsc;
 
+/// Windows GUI build started from a terminal: write the log (and `--help`,
+/// `--version`) to that terminal. Output that already goes somewhere (a pipe
+/// or file the parent set up, as in tests and the plugin) is left alone.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: plain queries; attaching fails harmlessly without a parent
+    // console (started from Explorer, a shortcut or the plugin).
+    unsafe {
+        let has_output =
+            GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+        if !has_output {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console();
     let argv: Vec<String> = std::env::args().collect();
     let args = AppArgs::parse(argv.clone());
     if args.help {
@@ -197,6 +225,7 @@ fn main() -> ExitCode {
             .with_title("mvid")
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([480.0, 320.0]),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let shared = handle.shared.clone();
@@ -267,4 +296,53 @@ fn update_options() -> mvid_app::update::UpdateOptions {
 /// dropping the runtime would wait for it.
 fn finish(rt: tokio::runtime::Runtime) {
     rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// Window renderer setup. Two queued frames instead of eframe's low-latency
+/// one: with only one, a frame whose GPU work runs late (video uploads and
+/// YUV conversion, large in a fullscreen window) misses vsync and the window
+/// drops to half rate in bursts.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuSetup};
+    let mut options = eframe::NativeOptions::default()
+        .wgpu_options
+        .with_surface_config(SurfaceConfig::HIGH_THROUGHPUT);
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.native_adapter_selector = Some(std::sync::Arc::new(pick_adapter));
+    }
+    options
+}
+
+/// The window's GPU: the most capable kind (discrete, then integrated, ...),
+/// and on that DirectX 12 before Vulkan. wgpu alone takes Vulkan first, and
+/// on Windows a Vulkan window shown on a monitor wired to another GPU (the
+/// integrated one) stuttered and froze when maximized; DXGI handles that
+/// case. `WGPU_BACKEND=vulkan` (or `dx12`, `gl`) still restricts the choice.
+fn pick_adapter(
+    adapters: &[eframe::egui_wgpu::wgpu::Adapter],
+    surface: Option<&eframe::egui_wgpu::wgpu::Surface<'_>>,
+) -> Result<eframe::egui_wgpu::wgpu::Adapter, String> {
+    use eframe::egui_wgpu::wgpu::{Backend, DeviceType};
+    let rank = |a: &&eframe::egui_wgpu::wgpu::Adapter| {
+        let info = a.get_info();
+        let kind = match info.device_type {
+            DeviceType::DiscreteGpu => 0,
+            DeviceType::IntegratedGpu => 1,
+            DeviceType::Other => 2,
+            DeviceType::VirtualGpu => 3,
+            DeviceType::Cpu => 4,
+        };
+        let backend = match info.backend {
+            Backend::Dx12 | Backend::Metal => 0,
+            Backend::Vulkan => 1,
+            _ => 2,
+        };
+        (kind, backend)
+    };
+    adapters
+        .iter()
+        .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+        .min_by_key(rank)
+        .cloned()
+        .ok_or_else(|| format!("no GPU can draw this window ({} found)", adapters.len()))
 }

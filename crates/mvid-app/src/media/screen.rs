@@ -3,7 +3,8 @@
 //! * macOS: ScreenCaptureKit with the system picker (the user chooses a
 //!   display, window or application in a system sheet; needs Screen Recording
 //!   permission).
-//! * Windows: the primary screen (first source).
+//! * Windows: the primary screen (first source). With HDR or Automatic
+//!   color management on, `screen_wgc` captures instead (see there).
 //! * Linux: X11, or the XDG desktop portal on Wayland (`glib-main-loop`).
 //!
 //! `capture_frame()` is driven by our own timer at `fps`.
@@ -24,12 +25,57 @@ use super::source::{ErrorFn, FrameOut, sleep_until};
 pub struct ScreenCapture {
     pub fps: u32,
     pub include_cursor: bool,
+    /// What to show (mvid's picker, Windows); `None`: the main screen (or
+    /// the system picker on macOS).
+    pub source: Option<super::capture_source::ScreenSource>,
 }
 
 impl ScreenCapture {
     /// Capture loop for [`super::source::LocalVideo::start`]. Calls `on_error`
     /// and returns on a permanent failure.
     pub fn run(self, out: FrameOut, stop: Arc<AtomicBool>, on_error: ErrorFn) {
+        // Windows with HDR or Automatic color management: libwebrtc's 8-bit
+        // capture comes out far too dark; capture FP16 and map it to SDR.
+        // Windows with GPU encoding: capture, convert and encode on the GPU.
+        #[cfg(target_os = "windows")]
+        if out.is_pre_encoded()
+            && let Some(color) = super::screen_wgc::capture_color(self.source)
+        {
+            match super::gpu_screen_win::run(
+                self.source,
+                color,
+                self.include_cursor,
+                self.fps,
+                out.clone(),
+                stop.clone(),
+                on_error.clone(),
+            ) {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "GPU screen pipeline unavailable; capturing on the CPU"
+                ),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(info) = super::screen_wgc::wanted(self.source) {
+            match super::screen_wgc::HdrCapture::open(self.source, info, self.include_cursor) {
+                Ok(c) => {
+                    c.run(self.fps, out, stop, on_error);
+                    return;
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "Windows Graphics Capture unavailable; using libwebrtc"
+                ),
+            }
+        }
+        // libwebrtc only captures the main screen here.
+        if self.source.is_some_and(|s| !s.is_primary()) {
+            on_error("This screen or window cannot be captured on this computer.".into());
+            return;
+        }
+
         // macOS: `Generic` builds `CreateGenericCapturerSck`, whose system
         // picker offers displays, windows and applications (`Screen` offers
         // displays only). What the user picks is observed separately by

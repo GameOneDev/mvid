@@ -9,13 +9,16 @@ members = [
     "crates/mvid-app", "crates/mvid-e2e",
 ]
 # Locally patched crates.io packages (see [patch.crates-io] below).
-exclude = ["vendor/livekit-0.12.1"]
+exclude = ["vendor/livekit-0.12.1", "vendor/libwebrtc-0.4.2"]
 
 # livekit 0.12.1 + one patch: TrackPublishOptions::stereo, so SFU screen-share
 # audio stays stereo (vendor/livekit-0.12.1/MVID-PATCH.md,
 # docs/design/audio-streaming.md).
 [patch.crates-io]
 livekit = { path = "vendor/livekit-0.12.1" }
+# Receive buffering and screen-content pre-encoded sources
+# (vendor/libwebrtc-0.4.2/MVID-PATCH.md).
+libwebrtc = { path = "vendor/libwebrtc-0.4.2" }
 
 [workspace.package]
 version = "0.1.0"

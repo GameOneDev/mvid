@@ -8,12 +8,21 @@
 pub mod audio;
 pub mod audio_capture;
 pub mod audio_playback;
+pub mod capture_source;
+#[cfg(target_os = "windows")]
+mod capture_sources_win;
 pub mod relay;
 pub mod source;
 pub mod test_pattern;
 
+#[cfg(target_os = "windows")]
+mod gpu_screen_win;
+#[cfg(target_os = "windows")]
+mod hw_encoder_win;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod screen;
+#[cfg(target_os = "windows")]
+mod screen_wgc;
 
 #[cfg(feature = "camera")]
 pub mod camera;
@@ -86,6 +95,12 @@ pub trait FrameSink: Send + Sync + 'static {
     /// Whether anybody looks at `tile`. A stream nobody looks at can be
     /// paused at its source (see [`FrameStore::set_pause_hidden`]).
     fn wants(&self, _tile: TileKey) -> bool {
+        true
+    }
+    /// Whether a local preview frame of `tile` would be shown now (the UI
+    /// hides your own preview while mvid is in the background). Capture
+    /// paths skip preparing preview frames when not.
+    fn wants_preview(&self, _tile: TileKey) -> bool {
         true
     }
     /// Changes whenever the answer of [`FrameSink::wants`] may have changed;
@@ -326,6 +341,11 @@ impl FrameStore {
         self.remote_shown.subscribe()
     }
 
+    /// Frames received so far (store-wide counter; diagnostics).
+    pub fn seq(&self) -> u64 {
+        self.last_seq.load(Ordering::Relaxed)
+    }
+
     /// Wake the UI (e.g. after a view-model change).
     pub fn wake(&self) {
         self.notify();
@@ -421,9 +441,12 @@ impl FrameSink for FrameStore {
             slot.frame.received += 1;
             slot.frame.source_width = buffer.width();
             slot.frame.source_height = buffer.height();
+            // 25 % slack: with a stream at exactly the cap, arrival jitter
+            // must not make every other frame "too early" (60 fps capped at
+            // 60 would otherwise show 30-20 fps with stutter).
             let throttled = slot
                 .last_convert
-                .is_some_and(|t| now.duration_since(t) < self.min_interval);
+                .is_some_and(|t| now.duration_since(t) < self.min_interval * 3 / 4);
             let job = match wanted {
                 Some((w, h, yuv)) if !throttled && w > 0 && h > 0 => {
                     slot.last_convert = Some(now);
@@ -495,6 +518,15 @@ impl FrameSink for FrameStore {
         self.tiles.lock().remove(&tile);
         self.demand_tx.send_replace(());
         self.notify();
+    }
+
+    fn wants_preview(&self, tile: TileKey) -> bool {
+        let shown = match &*self.demand.lock() {
+            Demand::All => true,
+            Demand::Only(m) => m.contains_key(&tile),
+        };
+        // Unknown tile: its first frame makes it appear in the UI.
+        shown || !self.tiles.lock().contains_key(&tile)
     }
 
     fn wants(&self, tile: TileKey) -> bool {
@@ -653,6 +685,23 @@ pub async fn read_track_tapped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_preview_is_skipped_when_not_shown() {
+        use livekit::webrtc::prelude::I420Buffer;
+        let store = FrameStore::new(1000, 64);
+        let me = TileKey::local(StreamKind::Screen);
+        let other = TileKey::remote(7, StreamKind::Screen);
+        // Nothing known yet: the first frame must reach the UI.
+        assert!(store.wants_preview(me));
+        store.on_frame(me, &I420Buffer::new(16, 8));
+        assert!(store.wants_preview(me));
+        // mvid in the background: the UI shows only other people's tiles.
+        store.set_visible_tiles([(other, [64, 36])].into_iter().collect());
+        assert!(!store.wants_preview(me));
+        store.set_visible_tiles([(me, [64, 36]), (other, [64, 36])].into_iter().collect());
+        assert!(store.wants_preview(me));
+    }
 
     #[test]
     fn fit_width_keeps_aspect() {

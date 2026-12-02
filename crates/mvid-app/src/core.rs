@@ -27,7 +27,7 @@ use crate::ipc::{Backoff, IpcClient, IpcEvent};
 use crate::media::audio::AudioMeter;
 use crate::media::audio_capture::{AudioStatus, ScreenAudio, ScreenAudioOptions};
 use crate::media::audio_playback::{AudioPlayback, StreamGain};
-use crate::media::source::{CaptureLimits, ErrorFn, LiveFn, LocalVideo, SourceOptions};
+use crate::media::source::{CaptureLimits, ErrorFn, GpuEncode, LiveFn, LocalVideo, SourceOptions};
 use crate::media::test_pattern::TestPattern;
 use crate::media::{FrameSink, FrameStore, Owner, TileKey};
 use crate::p2p::{
@@ -96,7 +96,10 @@ const RELAY_REPLY_PER_SEC: f64 = 2.0;
 /// Commands from the UI (or a signal handler).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
+    /// Share the main screen (or, on macOS, what the system picker offers).
     StartScreen,
+    /// Share a monitor or window chosen in mvid's picker (Windows).
+    StartScreenSource(crate::media::capture_source::ScreenChoice),
     StartCamera,
     Stop(StreamKind),
     Watch {
@@ -455,7 +458,11 @@ fn stats_idle_reason(tile: TileKey, live: bool) -> Option<&'static str> {
 
 /// Spawn the controller on the current tokio runtime.
 pub fn spawn(opts: CoreOptions) -> CoreHandle {
-    let frames = Arc::new(FrameStore::new(30, 1920));
+    // One libwebrtc runtime for the whole run, whose audio engine never
+    // shuts down between connections (see rtc::keep_media_engine).
+    crate::rtc::keep_media_engine();
+    // Show every frame up to the highest rate a stream can be sent at.
+    let frames = Arc::new(FrameStore::new(crate::settings::MAX_FPS, 1920));
     let shared = Arc::new(Shared {
         vm: Mutex::new(ViewModel {
             mode: "P2P",
@@ -780,6 +787,9 @@ impl Core {
             sink,
         );
         backend.set_audio_playback(shared.audio.clone());
+        backend.set_receive_buffer(crate::settings::watch_buffer_seconds(
+            opts.config.video.watch_buffer_ms,
+        ));
         let mut limits = HashMap::new();
         for kind in [StreamKind::Screen, StreamKind::Camera] {
             let p = opts.config.video.effective(kind);
@@ -1309,6 +1319,7 @@ impl Core {
     fn on_ui(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::StartScreen => self.start_screen(),
+            UiCommand::StartScreenSource(c) => self.start_screen_with(Some(c)),
             UiCommand::StartCamera => self.start_camera(),
             UiCommand::Stop(kind) => self.stop_local(kind),
             UiCommand::Watch { session, kind } => {
@@ -1476,7 +1487,12 @@ impl Core {
 
     /// The effective encoder settings of `kind` as SFU publish options.
     fn publish_params(&self, kind: StreamKind) -> PublishParams {
-        PublishParams::from_settings(&self.cfg.video.effective(kind), &self.encodable)
+        let mut p = PublishParams::from_settings(&self.cfg.video.effective(kind), &self.encodable);
+        p.pre_encoded = self
+            .local
+            .get(&kind)
+            .and_then(|l| l.video.pre_encoded_codec());
+        p
     }
 
     /// Apply new video settings live and save them: capture caps at once,
@@ -1509,6 +1525,8 @@ impl Core {
             );
             if let Some(l) = self.limits.get(&kind) {
                 l.set(b.max_height, b.max_fps);
+                l.set_adapt_size(b.degradation != crate::settings::Degradation::KeepResolution);
+                l.set_max_bitrate(b.max_bitrate_bps());
             }
             self.p2p.backend_mut().set_send_params(kind, b.clone());
             if size_change_needs_restart(&a, &b) && self.is_live(kind) && self.sfu.is_some() {
@@ -1532,6 +1550,17 @@ impl Core {
         }
         if old.share_audio != self.cfg.video.share_audio {
             self.share_audio_changed();
+        }
+        if old.watch_buffer_ms != self.cfg.video.watch_buffer_ms {
+            let seconds = crate::settings::watch_buffer_seconds(self.cfg.video.watch_buffer_ms);
+            tracing::info!(
+                ms = self.cfg.video.watch_buffer_ms,
+                "receive buffering changed"
+            );
+            self.p2p.backend_mut().set_receive_buffer(seconds);
+            if let Some(s) = &self.sfu {
+                s.send(SfuCommand::SetReceiveBuffer { seconds });
+            }
         }
         if old.screen_content != self.cfg.video.screen_content
             && self.local.contains_key(&StreamKind::Screen)
@@ -1869,6 +1898,11 @@ impl Core {
     }
 
     fn start_screen(&mut self) {
+        self.start_screen_with(None);
+    }
+
+    /// Share `choice` (`None`: the main screen / system picker).
+    fn start_screen_with(&mut self, choice: Option<crate::media::capture_source::ScreenChoice>) {
         if self.local.contains_key(&StreamKind::Screen) {
             return;
         }
@@ -1877,13 +1911,18 @@ impl Core {
         let id = self.local_id;
         // Before the video capture: on macOS the audio side has to watch the
         // picker before it opens.
-        let audio = self.start_screen_audio(id);
+        let audio = self.start_screen_audio(id, choice.as_ref().map(|c| c.audio_selection()));
         let on_live = self.live_fn(StreamKind::Screen, id);
         let params = self.cfg.video.effective(StreamKind::Screen);
         let limits = self.limit(StreamKind::Screen, &params);
         // Text: libwebrtc's screencast mode (sharp, keeps resolution).
         // Motion: a regular video source (smooth). Fixed per source.
         let is_screencast = self.cfg.video.screen_content == ScreenContent::Text;
+        // GPU H.264 (Windows) when on and a hardware encoder opens.
+        let gpu_encode = self.cfg.video.gpu_encode.then(|| GpuEncode {
+            bitrate_bps: params.max_bitrate_bps().min(u64::from(u32::MAX)) as u32,
+            codec: crate::settings::gpu_codec(&params.codecs),
+        });
         let res = if self.test_pattern {
             let p = TestPattern::new(1280, 720, params.max_fps);
             let (width, height) = capped_size(1280, 720, params.max_height);
@@ -1894,6 +1933,7 @@ impl Core {
                     resolution: VideoResolution { width, height },
                     is_screencast,
                     limits: Some(limits),
+                    gpu_encode,
                 },
                 Some(preview),
                 Some(on_live),
@@ -1902,7 +1942,9 @@ impl Core {
         } else {
             start_screen_capture(
                 &params,
+                choice.as_ref(),
                 is_screencast,
+                gpu_encode,
                 limits,
                 preview,
                 on_live,
@@ -1929,7 +1971,11 @@ impl Core {
 
     /// Computer audio for the screen share `id`, when wanted: the setting
     /// (not with the test pattern, which is no real screen) or `--test-tone`.
-    fn start_screen_audio(&mut self, id: u64) -> Option<ScreenAudio> {
+    fn start_screen_audio(
+        &mut self,
+        id: u64,
+        selection: Option<crate::media::audio_capture::ShareSelection>,
+    ) -> Option<ScreenAudio> {
         let wanted = self.test_tone || (self.cfg.video.share_audio && !self.test_pattern);
         if !wanted {
             return None;
@@ -1940,6 +1986,7 @@ impl Core {
             ScreenAudioOptions {
                 mumble_pid: self.mumble_pid,
                 test_tone: self.test_tone,
+                selection,
             },
             Arc::new(move |st| {
                 let _ = tx.send((id, st));
@@ -2088,6 +2135,7 @@ impl Core {
                     resolution: VideoResolution { width, height },
                     is_screencast: false,
                     limits: Some(limits),
+                    gpu_encode: None,
                 },
                 Some(preview),
                 Some(on_live),
@@ -2115,6 +2163,8 @@ impl Core {
     fn limit(&self, kind: StreamKind, params: &StreamParams) -> Arc<CaptureLimits> {
         let l = self.limits[&kind].clone();
         l.set(params.max_height, params.max_fps);
+        l.set_adapt_size(params.degradation != crate::settings::Degradation::KeepResolution);
+        l.set_max_bitrate(params.max_bitrate_bps());
         l
     }
 
@@ -2126,6 +2176,9 @@ impl Core {
         self.p2p
             .backend_mut()
             .set_local_track(kind, Some(l.track()));
+        self.p2p
+            .backend_mut()
+            .set_local_pre_encoded(kind, l.pre_encoded_codec());
         self.local.insert(
             kind,
             Local {
@@ -2172,6 +2225,7 @@ impl Core {
             }
         }
         self.p2p.backend_mut().set_local_track(kind, None);
+        self.p2p.backend_mut().set_local_pre_encoded(kind, None);
         if kind == StreamKind::Screen {
             self.stop_screen_audio();
         }
@@ -3161,6 +3215,9 @@ impl Core {
                 kind,
             });
         }
+        session.send(SfuCommand::SetReceiveBuffer {
+            seconds: crate::settings::watch_buffer_seconds(self.cfg.video.watch_buffer_ms),
+        });
         self.republish.clear();
         self.republish_at = None;
         self.sfu = Some(session);
@@ -3331,9 +3388,12 @@ impl Core {
 /// Start the real screen capture. Frames are scaled to the height cap; the
 /// declared size (which LiveKit sizes layers from) is 16:9 at the cap.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn start_screen_capture(
     params: &StreamParams,
+    choice: Option<&crate::media::capture_source::ScreenChoice>,
     is_screencast: bool,
+    gpu_encode: Option<GpuEncode>,
     limits: Arc<CaptureLimits>,
     preview: Arc<dyn FrameSink>,
     on_live: LiveFn,
@@ -3343,15 +3403,17 @@ fn start_screen_capture(
     let cap = ScreenCapture {
         fps: params.max_fps,
         include_cursor: true,
+        source: choice.map(|c| c.source),
     };
     let (width, height) = declared_size(params.max_height, 1080);
     LocalVideo::start_with(
         SourceOptions {
             kind: StreamKind::Screen,
-            label: "Screen",
+            label: choice.map_or("Screen", |c| c.title.as_str()),
             resolution: VideoResolution { width, height },
             is_screencast,
             limits: Some(limits),
+            gpu_encode,
         },
         Some(preview),
         Some(on_live),
@@ -3360,9 +3422,12 @@ fn start_screen_capture(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[allow(clippy::too_many_arguments)]
 fn start_screen_capture(
     _params: &StreamParams,
+    _choice: Option<&crate::media::capture_source::ScreenChoice>,
     _is_screencast: bool,
+    _gpu_encode: Option<GpuEncode>,
     _limits: Arc<CaptureLimits>,
     _preview: Arc<dyn FrameSink>,
     _on_live: LiveFn,
@@ -4010,6 +4075,8 @@ mod tests {
                     format!("unsubscribe {session} {}", kind.as_str())
                 }
                 SfuCommand::Stats { tile, .. } => format!("stats {tile:?}"),
+                // Sent with every new session; not what these tests check.
+                SfuCommand::SetReceiveBuffer { .. } => continue,
                 SfuCommand::Leave => "leave".into(),
             });
         }
