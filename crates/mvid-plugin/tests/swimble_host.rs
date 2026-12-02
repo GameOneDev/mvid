@@ -419,7 +419,7 @@ fn swimble_attach_init_shutdown() {
         std::env::set_var("MVID_AUTOSTART", "0");
         std::env::remove_var(mvid_plugin::engine_loader::ENGINE_ENV);
     }
-    let discovery_dir = run.join("mvid");
+    let discovery_dir = mvid_plugin::discovery::default_dir().expect("discovery dir");
 
     // 1. Stock Mumble: attach is never called.
     assert!(swimble::attached_host().is_none());
