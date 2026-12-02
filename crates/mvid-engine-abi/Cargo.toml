@@ -1,0 +1,17 @@
+[package]
+name = "mvid-engine-abi"
+description = "C ABI between mvid-plugin and the Swimble-only in-process video engine (mvid_engine.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+# No dependencies: both the small plugin and the engine cdylib use it.
+[dependencies]

@@ -39,6 +39,8 @@ mvid only carries video between people **in the same Mumble channel**.
 | `crates/mvid-mumble` | lib | Async Mumble TCP control protocol (codec, typed protobuf messages, TLS, persistent certificates, `getUserHash`-compatible hashing). Used by the bridge's bot and by the dev server. |
 | `crates/mvid-plugin` | cdylib | Loaded by Mumble (plugin API 1.2.0). Talks to Murmur through plugin data, mirrors channel membership, reads the root-description trust tag, serves `mvid-app` over local IPC (forwarding app-bound signals with the sender's certificate hash), writes a private discovery file so an app started by hand can find it, and posts plain-text events to the chat log. It contains **no media code** and no libwebrtc. |
 | `crates/mvid-app` | bin | The companion app: capture, encode, WebRTC (P2P or LiveKit SFU), decode and render. Decides bridge trust and the transport mode. The tile grid UI, source picker and roster mirror Mumble's channel. |
+| `crates/mvid-engine-abi` | lib | The small C ABI between the plugin and the Swimble engine (`mvid_engine.h`: `mvid_engine_abi/start/on_host_event/stop`). No dependencies. |
+| `crates/mvid-engine-swimble` | cdylib | The **Swimble engine**, `swimble/libmvid_engine.dylib`: mvid-app's controller and media stack (without its egui window and updater) running inside [Swimble](#swimble-mode), with Swimble's native UI, prompts, storage and video surfaces. See [Swimble mode](#swimble-mode). |
 | `crates/mvid-bridge` | bin | Optional server component. A Mumble bot that announces itself to clients, mints LiveKit tokens for the requester's *current* channel, seals them to the requesting app, and keeps LiveKit rooms in sync with Mumble channels (RemoveParticipant, plus webhooks). |
 | `crates/mvid-devserver` | bin | A minimal Mumble server for local tests (channels, users, plugin data, descriptions, rate limit). It lets the whole stack run without Docker or a real Murmur. |
 | `crates/mvid-e2e` | tests | End-to-end harness: the real plugin worker driven over a real Mumble connection to `mvid-devserver`, fake or real app controllers, and the real bridge with a recording stand-in for LiveKit's API. See [DEVELOPING.md](DEVELOPING.md#end-to-end-tests-mvid-e2e). |
@@ -250,6 +252,184 @@ This is the most visible design decision. It is forced by the platforms:
 
 The plugin stays small and safe: no media, no libwebrtc, no blocking in
 callbacks.
+
+## Swimble mode
+
+[Swimble](https://github.com/GameOneDev/Swimble) is a native macOS Mumble
+client. It loads stock Mumble plugins and offers an optional extension layer
+(Swimble Extension ABI v1: native settings pages, windows, menus, HUD items,
+prompts, video surfaces). The same `mvid-<v>.mumble_plugin` works in both
+hosts. In Swimble, the video stack runs **inside** Swimble and no companion
+app is needed; in stock Mumble nothing changes.
+
+| Host | What runs | UI | Permission prompts name |
+|---|---|---|---|
+| Stock Mumble | plugin (IPC) + separate `mvid.app` | egui companion app | mvid.app |
+| Swimble with engine | plugin + `swimble/libmvid_engine.dylib` in-process | native Swimble UI, no companion app | Swimble |
+| Swimble, engine missing / failed / switched off | same as stock | companion app, plus a one-line settings page saying so | mvid.app |
+
+```
+ ┌───────────────────────────── Swimble process ─────────────────────────────┐
+ │                                                                           │
+ │  Swimble plugin host ──loads──▶ libmvid_plugin.dylib (unchanged Core,     │
+ │    │  ▲   Mumble API 1.2 +        │  worker, IPC server)                  │
+ │    │  │   swimble_plugin_attach   │ dlopen(RTLD_NOW|RTLD_LOCAL|           │
+ │    │  │                           ▼         RTLD_NODELETE)                │
+ │    │  │                  swimble/libmvid_engine.dylib                     │
+ │    │  └── swimble.* ───── mvid-app controller + libwebrtc + capture       │
+ │    │      services        (connects to the worker's IPC socket as         │
+ │    │      (ui, video,      "the app": link v1, same messages)            │
+ │    │       prompts, …)                                                    │
+ └────┼──────────────────────────────────────────────────────────────────────┘
+      ▼ plugin data via Murmur (unchanged)      WebRTC: P2P / SFU (unchanged)
+```
+
+**Detection.** Swimble calls `swimble_plugin_attach` after
+`mumble_registerAPIFunctions` and **before** `mumble_init`; stock Mumble never
+calls it (`crates/mvid-plugin/src/swimble.rs`). Attach only checks versions
+and table sizes, stores the host table and requests its capabilities (`ui`,
+`storage`, `secrets`, `video`, `notify`, `prompts`, `capture_screen`,
+`capture_camera`, `capture_audio`; never `multi_connection`). `mumble_init`
+then picks the mode (`exports.rs`):
+
+- not attached: exactly today's worker configuration (discovery file,
+  autostart, companion app);
+- attached: the engine needs the `ui` and `video` grants (the live ones from
+  `swimble.permissions` `query`, else `granted_caps`; the user can switch
+  capabilities off), or it would start and show nothing. With both,
+  `engine_loader.rs` finds the engine (`MVID_ENGINE=<path>` overrides, and
+  `=0`/`off` disables, the lookup; otherwise
+  `<bundle_dir>/swimble/libmvid_engine.dylib`, `bundle_dir` from
+  `swimble.core`, then the plugin image's `../swimble/`), loads it with `RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE`,
+  checks every symbol and the ABI major, and on macOS refuses when another
+  libwebrtc is already in the process (`objc_getClass("RTCPeerConnectionFactory")`).
+  The worker starts without discovery file, app path or autostart, and its
+  `launch_target()` URL (IPC endpoint and token) goes to
+  `mvid_engine_start`, which returns at once.
+- any failure: logged to our log and Swimble's plugin log, a small settings
+  page ("Native video unavailable: <reason>; using the mvid companion app."),
+  and the stock worker.
+- the engine's own failures are asynchronous (no runtime, the IPC connection
+  refused, a panic) and show as a missing app connection: a watchdog thread
+  gives the engine 10 s (`MVID_ENGINE_CONNECT_GRACE_MS`) to authenticate, and
+  as long again after losing the connection; then it stops the engine and
+  switches to the stock worker with the same settings page, catching up on
+  the server state like a plugin enabled while connected. An engine that
+  panics withdraws its trees, chip and prompt and says so on the settings
+  page until then.
+- enabled while already connected: the same thread runs the
+  already-synchronized catch-up once the engine has connected (at most 2 s,
+  `ENGINE_CATCH_UP_WAIT`), so the Core's server-sync chat line says "ready"
+  instead of asking the user to start the companion app.
+
+`mumble_shutdown` stops the engine first (bounded wait), then the worker. The
+images are never unloaded, so disable/enable reuses them and the engine can
+start again after a stop.
+
+**What stays the same.** The plugin Core, `mvid-proto` (IPC_VERSION 1) and
+every wire message are untouched: the engine is "the app" to the worker
+(`IpcClient` unchanged), so a Swimble user interoperates with stock mvid users
+over P2P and through the SFU by construction. The plugin stays small and
+libwebrtc-free (CI gates below).
+
+**The engine** (`crates/mvid-engine-swimble`) runs mvid-app's controller
+(`core::spawn_with`) built without its `gui`/`updater` features, on its own
+tokio runtime, and maps it onto Swimble services:
+
+- `ui_bridge.rs`: the view model, diffed per slot into `sui/1` trees: the
+  plugin settings page (everything the egui settings offer except autostart
+  and updates), a HUD (Share Screen / Camera / Stop, viewer count), the user
+  menu (Watch screen / camera), user decorations, a status chip and a viewer
+  window with one tile per stream (video surface, volume, Stop);
+- `surface_sink.rs`: a `FrameSink` that pushes frames to `swimble.video`
+  surfaces (CVPixelBuffer on macOS, else I420); surface visibility drives
+  `wants()`, so a hidden tile pauses decode on the SFU path;
+- `prompts.rs`: P2P consent, bridge trust (TOFU) and the relay question as
+  native sheets;
+- `store.rs`: the same `config.toml` text in `swimble.storage`; the TURN
+  password as a `swimble.settings` secret;
+- `capture.rs`: mvid's own capture code (ScreenCaptureKit, nokhwa, Core Audio
+  tap) runs in-process and is declared with `declare_capture_active`, so
+  Swimble shows its sharing chip and its [Stop] ends the share. The worker
+  reports Swimble's PID, so Swimble's own voice is never in a shared screen's
+  audio;
+- the PeerConnectionFactory uses a synthetic audio device, never the platform
+  ADM (it would clash with Swimble's VoiceProcessingIO).
+
+**Only one libwebrtc per process.** Swimble never links libwebrtc; the engine
+links it statically and exports only `mvid_engine_*`, and is opened
+`RTLD_LOCAL`. The loader refuses to start when another copy is already
+loaded.
+
+**Packaging.** One bundle (`scripts/package-plugin.sh`):
+
+```
+mvid-<v>.mumble_plugin
+  manifest.xml               <assets> (unchanged) + <swimble abi="1"> block
+  macos/libmvid_plugin.dylib    linux/…, windows/…   (what Mumble extracts)
+  swimble/libmvid_engine.dylib  Swimble only: macOS universal, sha256 in the manifest
+  swimble/LICENSE-libwebrtc.md, swimble/NOTICE-webrtc-sys.md
+```
+
+Mumble extracts only the `<assets>` library, so the engine never reaches
+stock Mumble. Swimble verifies the engine's SHA-256 at install and extracts
+everything. The `<swimble>` block also lists the capabilities (shown on
+Swimble's trust sheet before the first enable; a test keeps them equal to the
+plugin's `REQUESTED_CAPS`) and the services used.
+`MVID_PACKAGE_ENGINE=0` (or no engine built) makes a "lite" bundle that is
+byte-for-byte the plain Mumble bundle, without the `<swimble>` block.
+
+**CI gates** (`scripts/check-plugin-binary.sh`, `scripts/check-plugin-bundle.sh`,
+run in `ci.yml` and `release.yml`): the plugin exports only `mumble_*` and
+`swimble_plugin_*`; no webrtc/livekit library is linked (`otool -L` /
+`readelf -d`) and no such symbol is inside (`nm`); a size budget (12 MiB
+universal macOS, 6 MiB otherwise); on macOS no static initialisers
+(`__mod_init_func` / `__init_offsets` empty). The engine is built alone
+(`cargo build -p mvid-engine-swimble`: in a workspace build, feature
+unification would link egui into it) and must export the four
+`mvid_engine_*` symbols. The bundle checks re-hash the engine against the
+manifest and check the lite bundle has no `<swimble>` traces.
+
+### Swimble mode: sizes and on-demand download
+
+Measured on Linux x86_64 (release, thin LTO, rustc 1.97, libwebrtc
+`webrtc-a545de4`), December 2026:
+
+| Library | Size | `strip -x` | Deflate (zip) |
+|---|---|---|---|
+| `libmvid_plugin.so` before Swimble support (`main`) | 4,369,920 B | 3,335,432 B | 1.69 MB |
+| `libmvid_plugin.so` with Swimble support | 4,377,712 B (+7.8 KB) | 3,328,696 B | 1.69 MB |
+| `libmvid_engine.so` | 44.3 MB | 33,797,088 B (32.2 MiB) | 13.9 MB |
+| Linux bundle, lite (one library) | | | 1,693,541 B |
+| Linux bundle + engine stand-in (the `.so` in the macOS slot) | | | 15,656,187 B |
+
+The plugin grows by 0.2 %; its exports are the 23 `mumble_*` plus the two
+`swimble_plugin_*` symbols, and it links only libc and libgcc_s.
+
+macOS universal, estimated (not built here): CI artifacts of the current
+release give a zipped universal plugin of 3.2 MB (Linux x64: 1.75 MB) and a
+zipped universal `mvid.app` of 38.5 MB (Linux app tarball: 24.2 MB). With the
+Linux engine at about 58 % of the Linux app (compressed), the universal engine
+should be about **22 MB compressed, 50–55 MB uncompressed**, and the release
+bundle about **30 MB instead of 8 MB**. The `Swimble engine (build +
+package)` step of `ci.yml` (macOS) prints the real single-arch numbers and
+uploads the test bundle.
+
+**Recommendation: ship the engine inside the bundle (no `href`) for now.**
+
+- Swimble does not download `href` components; the plugin would have to fetch
+  the engine itself (its `https.rs` could), store it in `data_dir`, verify a
+  hash it trusts, and deal with first-enable latency, offline machines,
+  proxies and a second update channel. Inline, Swimble verifies the hash at
+  install and the bundle stays one atomic, offline-installable file.
+- The cost is download size for stock Mumble users: roughly +22 MB per
+  install or plugin update. Swimble's limits (256 MiB uncompressed per
+  bundle) are far away.
+- Revisit when the measured universal engine exceeds about 40 MB compressed,
+  or when Mumble users report the size: then publish the engine as its own
+  release asset and declare it with `href=` plus `sha256` (the manifest
+  syntax is already supported by Swimble), with the plugin downloading it on
+  first enable in Swimble and falling back to the companion app meanwhile.
 
 ## Data flows
 

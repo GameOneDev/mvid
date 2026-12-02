@@ -3557,6 +3557,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mvid-engine-abi"
+version = "0.1.0"
+
+[[package]]
+name = "mvid-engine-swimble"
+version = "0.1.0"
+dependencies = [
+ "interprocess",
+ "livekit",
+ "mvid-app",
+ "mvid-engine-abi",
+ "mvid-proto",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "mvid-mumble"
 version = "0.1.0"
 dependencies = [
@@ -3587,6 +3609,7 @@ dependencies = [
  "getrandom 0.4.3",
  "interprocess",
  "libc",
+ "mvid-engine-abi",
  "mvid-proto",
  "rcgen",
  "rustls",

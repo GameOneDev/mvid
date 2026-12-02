@@ -8,17 +8,31 @@
 //! callbacks … `mumble_shutdown`. Disabling and re-enabling the plugin calls
 //! `mumble_shutdown` / `mumble_init` again on the same loaded library, so all
 //! global state is re-creatable.
+//!
+//! Swimble additionally calls `swimble_plugin_attach` ([`crate::swimble`])
+//! between `mumble_registerAPIFunctions` and `mumble_init`. Then
+//! `mumble_init` loads the in-process video engine
+//! ([`crate::engine_loader`]) and points it at the worker's IPC endpoint
+//! instead of preparing the companion app (no discovery file, no app
+//! launches); if that fails it continues exactly as in Mumble and says so on
+//! the plugin's Swimble settings page. Without attach (stock Mumble) nothing
+//! of this runs.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::callbacks::Callbacks;
 use crate::config::Config;
 use crate::core::CoreConfig;
+use crate::engine_loader::{self, Engine, LoadError};
 use crate::ffi::{self, MumbleStringWrapper, mumble_version_t};
 use crate::ffi_api::{self, FfiApi};
+use crate::ffi_swimble as sw;
+use crate::swimble::{self, HostRef};
 use crate::util::{clock_seed, pin_library, unix_secs};
 use crate::worker::{Worker, WorkerConfig};
 use crate::{logging, plugin_version};
@@ -34,9 +48,54 @@ use crate::{logging, plugin_version};
 /// cannot pull code out from under the detached thread.
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(900);
 
+/// How long `mumble_shutdown` waits for the Swimble engine (before the
+/// worker). The engine's image is never unloaded, so threads it leaves
+/// running past this point cannot lose their code.
+pub const ENGINE_STOP_WAIT: Duration = Duration::from_millis(1000);
+
+/// How long the running engine may be without an authenticated IPC
+/// connection to the worker (after its start, or after losing it) before
+/// the plugin gives up on it and falls back to the companion app: the
+/// engine's own failures (no runtime, IPC refused, a panic) are
+/// asynchronous and only show as a missing connection.
+/// `MVID_ENGINE_CONNECT_GRACE_MS` overrides it (tests).
+pub const ENGINE_CONNECT_GRACE: Duration = Duration::from_secs(10);
+/// See [`ENGINE_CONNECT_GRACE`].
+pub const ENGINE_CONNECT_GRACE_ENV: &str = "MVID_ENGINE_CONNECT_GRACE_MS";
+/// How often the engine watchdog looks at the connection.
+const WATCHDOG_POLL: Duration = Duration::from_millis(250);
+/// Enabled inside Swimble while already connected: how long the
+/// already-synchronized catch-up waits for the engine's IPC connection, so
+/// the Core's server-sync chat line reports "ready" instead of telling the
+/// user to start the companion app (the engine normally connects within
+/// milliseconds of `mumble_init`).
+pub const ENGINE_CATCH_UP_WAIT: Duration = Duration::from_secs(2);
+/// How often the watchdog looks while that catch-up is pending.
+const CATCH_UP_POLL: Duration = Duration::from_millis(10);
+
+/// How the plugin runs.
+#[derive(Debug, Clone, Copy)]
+pub enum Mode {
+    /// Stock Mumble (no attach): IPC + companion app, as always.
+    Mumble,
+    /// Swimble, engine running in-process.
+    SwimbleEngine {
+        /// The attached host.
+        host: HostRef,
+        /// The running engine.
+        engine: Engine,
+    },
+    /// Swimble, but the engine is unavailable: companion app, as in Mumble.
+    SwimbleFallback {
+        /// The attached host.
+        host: HostRef,
+    },
+}
+
 struct PluginState {
     worker: Worker,
     callbacks: Arc<Callbacks<FfiApi>>,
+    mode: Mode,
 }
 
 static STATE: Mutex<Option<PluginState>> = Mutex::new(None);
@@ -46,7 +105,7 @@ fn state() -> MutexGuard<'static, Option<PluginState>> {
 }
 
 /// Run `f`, converting a panic into `default` (never unwind into C).
-fn guard<R>(name: &'static str, default: R, f: impl FnOnce() -> R) -> R {
+pub(crate) fn guard<R>(name: &'static str, default: R, f: impl FnOnce() -> R) -> R {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(_) => {
@@ -81,8 +140,9 @@ const fn static_string(s: &'static CStr) -> MumbleStringWrapper {
 
 // ------------------------------------------------------------------ mandatory
 
-/// Initialize: start logging and the worker. Called on Mumble's main thread
-/// after `mumble_registerAPIFunctions`.
+/// Initialize: start logging and the worker (and, inside Swimble, the
+/// engine). Called on Mumble's main thread after
+/// `mumble_registerAPIFunctions`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mumble_init(plugin_id: ffi::mumble_plugin_id_t) -> ffi::mumble_error_t {
     guard("mumble_init", ffi::MUMBLE_EC_GENERIC_ERROR, || {
@@ -105,39 +165,365 @@ pub extern "C" fn mumble_init(plugin_id: ffi::mumble_plugin_id_t) -> ffi::mumble
                 return ffi::MUMBLE_STATUS_OK;
             }
             let config = Config::from_env();
-            let defaults = CoreConfig::default();
-            let cfg = WorkerConfig {
-                core: CoreConfig {
-                    autostart: config.autostart,
-                    autostart_flag: crate::config::autostart_flag_path(),
-                    seed: clock_seed(),
-                    initial_state_seq: unix_secs(),
-                    install_url: config.install_url.or(defaults.install_url.clone()),
-                    ..defaults
+            let (worker, mode) = match swimble::attached_host() {
+                None => match Worker::spawn(FfiApi, stock_worker_config(&config)) {
+                    Ok(w) => (w, Mode::Mumble),
+                    Err(e) => {
+                        tracing::error!(error = %e, "could not start worker");
+                        return ffi::MUMBLE_EC_GENERIC_ERROR;
+                    }
                 },
-                socket_user: config.socket_user,
-                app_path: config.app_path,
-                discovery_dir: crate::discovery::default_dir(),
-                ..WorkerConfig::default()
-            };
-            let worker = match Worker::spawn(FfiApi, cfg) {
-                Ok(w) => w,
-                Err(e) => {
-                    tracing::error!(error = %e, "could not start worker");
-                    return ffi::MUMBLE_EC_GENERIC_ERROR;
-                }
+                Some(host) => match init_swimble(host, plugin_id, &config) {
+                    Some(started) => started,
+                    None => return ffi::MUMBLE_EC_GENERIC_ERROR,
+                },
             };
             let callbacks = Arc::new(Callbacks::new(FfiApi, worker.input_sender()));
+            // Inside Swimble with the engine, the watchdog runs the
+            // already-synchronized catch-up once the engine is connected
+            // (see ENGINE_CATCH_UP_WAIT).
+            let deferred = matches!(mode, Mode::SwimbleEngine { .. })
+                && start_watchdog(
+                    worker.app_connected_flag(),
+                    config,
+                    Some(Arc::clone(&callbacks)),
+                );
             *g = Some(PluginState {
                 worker,
                 callbacks: Arc::clone(&callbacks),
+                mode,
             });
-            callbacks
+            (!deferred).then_some(callbacks)
         };
         // Enabled while already connected: catch up (main thread, inline API).
-        callbacks.check_already_synced();
+        if let Some(callbacks) = callbacks {
+            callbacks.check_already_synced();
+        }
         ffi::MUMBLE_STATUS_OK
     })
+}
+
+/// The worker configuration of stock Mumble (unchanged): discovery file,
+/// `MVID_APP`, the app's autostart marker.
+pub fn stock_worker_config(config: &Config) -> WorkerConfig {
+    let defaults = CoreConfig::default();
+    WorkerConfig {
+        core: CoreConfig {
+            autostart: config.autostart,
+            autostart_flag: crate::config::autostart_flag_path(),
+            seed: clock_seed(),
+            initial_state_seq: unix_secs(),
+            install_url: config.install_url.clone().or(defaults.install_url.clone()),
+            ..defaults
+        },
+        socket_user: config.socket_user.clone(),
+        app_path: config.app_path.clone(),
+        discovery_dir: crate::discovery::default_dir(),
+        ..WorkerConfig::default()
+    }
+}
+
+/// The worker configuration when the Swimble engine is "the app": the same
+/// IPC server, but no discovery file, no app path and never an app launch.
+pub fn engine_worker_config(config: &Config) -> WorkerConfig {
+    let mut cfg = stock_worker_config(config);
+    cfg.core.autostart = Some(false);
+    cfg.core.autostart_flag = None;
+    cfg.app_path = None;
+    cfg.discovery_dir = None;
+    cfg
+}
+
+/// Inside Swimble: start the worker for the engine and the engine, or fall
+/// back to the stock path (with the settings page). `None` only if no
+/// worker could be started at all.
+fn init_swimble(host: HostRef, plugin_id: u32, config: &Config) -> Option<(Worker, Mode)> {
+    let loaded = missing_caps(host.granted_caps())
+        .map_or_else(|| find_engine(host), |c| Err(LoadError::CapsNotGranted(c)));
+    let reason = match loaded {
+        Ok(engine) => match Worker::spawn(FfiApi, engine_worker_config(config)) {
+            Ok(mut worker) => match start_engine(&engine, &worker, host, plugin_id) {
+                Ok(()) => {
+                    tracing::info!(
+                        abi = format_args!("{:#x}", engine.abi()),
+                        "Swimble engine started"
+                    );
+                    host.log(sw::SWIMBLE_LOG_INFO, "mvid: native video engine started");
+                    return Some((worker, Mode::SwimbleEngine { host, engine }));
+                }
+                Err(e) => {
+                    // Nothing has connected yet: this returns at once.
+                    if !worker.shutdown(SHUTDOWN_WAIT) {
+                        pin_library();
+                    }
+                    e
+                }
+            },
+            Err(e) => {
+                tracing::error!(error = %e, "could not start worker");
+                return None;
+            }
+        },
+        Err(e) => e,
+    };
+    tracing::warn!(reason = %reason, "native video unavailable; using the companion app");
+    host.log(
+        sw::SWIMBLE_LOG_WARN,
+        &format!("mvid: native video unavailable: {reason}; using the mvid companion app"),
+    );
+    let status = host.show_fallback_page(&reason.to_string());
+    if status != sw::SWIMBLE_OK {
+        tracing::warn!(status, "could not show the fallback settings page");
+    }
+    match Worker::spawn(FfiApi, stock_worker_config(config)) {
+        Ok(w) => Some((w, Mode::SwimbleFallback { host })),
+        Err(e) => {
+            tracing::error!(error = %e, "could not start worker");
+            None
+        }
+    }
+}
+
+/// The engine draws everything through `swimble.ui` and `swimble.video`:
+/// without both grants it would start but show nothing, so the companion
+/// app takes over. `None` when both are granted.
+pub fn missing_caps(granted: u64) -> Option<&'static str> {
+    let ui = granted & sw::SWIMBLE_CAP_UI != 0;
+    let video = granted & sw::SWIMBLE_CAP_VIDEO != 0;
+    match (ui, video) {
+        (true, true) => None,
+        (false, true) => Some("ui"),
+        (true, false) => Some("video"),
+        (false, false) => Some("ui and video"),
+    }
+}
+
+/// Whether the engine has been without an app connection for too long.
+#[derive(Debug)]
+pub struct ConnWatch {
+    grace: Duration,
+    last_up: Instant,
+    ever: bool,
+}
+
+impl ConnWatch {
+    /// Watch from `now` (the engine start).
+    pub fn new(grace: Duration, now: Instant) -> Self {
+        Self {
+            grace,
+            last_up: now,
+            ever: false,
+        }
+    }
+
+    /// One look at the connection; `Some(reason)` once the engine has to be
+    /// given up.
+    pub fn check(&mut self, up: bool, now: Instant) -> Option<&'static str> {
+        if up {
+            self.last_up = now;
+            self.ever = true;
+            return None;
+        }
+        (now.saturating_duration_since(self.last_up) >= self.grace).then_some(if self.ever {
+            "the video engine stopped"
+        } else {
+            "the video engine did not connect"
+        })
+    }
+}
+
+struct Watchdog {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: JoinHandle<()>,
+}
+
+static WATCHDOG: Mutex<Option<Watchdog>> = Mutex::new(None);
+
+fn watchdog_slot() -> MutexGuard<'static, Option<Watchdog>> {
+    WATCHDOG.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the deferred already-synchronized catch-up should run now: the
+/// engine is connected, or it has had [`ENGINE_CATCH_UP_WAIT`].
+pub fn catch_up_due(app_up: bool, waited: Duration) -> bool {
+    app_up || waited >= ENGINE_CATCH_UP_WAIT
+}
+
+/// Watch the engine's IPC connection; see [`ENGINE_CONNECT_GRACE`]. With
+/// `catch_up`, also run its `check_already_synced` once [`catch_up_due`].
+/// Returns whether the watchdog runs (else the caller catches up itself).
+fn start_watchdog(
+    app_up: Arc<AtomicBool>,
+    config: Config,
+    catch_up: Option<Arc<Callbacks<FfiApi>>>,
+) -> bool {
+    let grace = std::env::var(ENGINE_CONNECT_GRACE_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(ENGINE_CONNECT_GRACE, Duration::from_millis);
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let flag = Arc::clone(&stop);
+    let spawned = std::thread::Builder::new()
+        .name("mvid-engine-watch".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let mut watch = ConnWatch::new(grace, started);
+            let mut catch_up = catch_up;
+            loop {
+                {
+                    let poll = if catch_up.is_some() {
+                        CATCH_UP_POLL
+                    } else {
+                        WATCHDOG_POLL
+                    };
+                    let (m, cv) = &*flag;
+                    let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    let (g, _) = cv
+                        .wait_timeout_while(g, poll, |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *g {
+                        return;
+                    }
+                }
+                let up = app_up.load(Ordering::Acquire);
+                if catch_up_due(up, started.elapsed())
+                    && let Some(callbacks) = catch_up.take()
+                {
+                    guard("engine catch-up", (), || callbacks.check_already_synced());
+                }
+                if let Some(reason) = watch.check(up, Instant::now()) {
+                    guard("engine watchdog", (), || engine_failed(&config, reason));
+                    return;
+                }
+            }
+        });
+    match spawned {
+        Ok(thread) => {
+            *watchdog_slot() = Some(Watchdog { stop, thread });
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not start the engine watchdog");
+            false
+        }
+    }
+}
+
+/// Stop the watchdog; waits for a fallback it is in the middle of.
+fn stop_watchdog() {
+    let Some(w) = watchdog_slot().take() else {
+        return;
+    };
+    {
+        let (m, cv) = &*w.stop;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+    let _ = w.thread.join();
+}
+
+/// The running engine failed after its start: stop it and switch to the
+/// stock path (companion app, discovery file, autostart as configured) with
+/// the fallback page, as if it had never loaded. Runs on the watchdog
+/// thread; no lock is held while waiting. Events from Mumble while the
+/// state is empty are dropped; the new worker catches up from a snapshot
+/// like a plugin enabled while connected.
+fn engine_failed(config: &Config, reason: &str) {
+    let old = {
+        let mut g = state();
+        if !matches!(g.as_ref().map(|s| s.mode), Some(Mode::SwimbleEngine { .. })) {
+            return;
+        }
+        g.take()
+    };
+    let Some(mut old) = old else { return };
+    let Mode::SwimbleEngine { host, engine } = old.mode else {
+        return;
+    };
+    tracing::warn!(
+        reason,
+        "native video failed; switching to the companion app"
+    );
+    drop(old.callbacks);
+    if !engine.stop(ENGINE_STOP_WAIT) {
+        tracing::warn!("Swimble engine did not stop in time; detached");
+    }
+    if !old.worker.shutdown(SHUTDOWN_WAIT) {
+        pin_library();
+    }
+    host.log(
+        sw::SWIMBLE_LOG_WARN,
+        &format!("mvid: native video unavailable: {reason}; using the mvid companion app"),
+    );
+    let status = host.show_fallback_page(reason);
+    if status != sw::SWIMBLE_OK {
+        tracing::warn!(status, "could not show the fallback settings page");
+    }
+    let worker = match Worker::spawn(FfiApi, stock_worker_config(config)) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!(error = %e, "could not start worker");
+            return;
+        }
+    };
+    let callbacks = Arc::new(Callbacks::new(FfiApi, worker.input_sender()));
+    *state() = Some(PluginState {
+        worker,
+        callbacks: Arc::clone(&callbacks),
+        mode: Mode::SwimbleFallback { host },
+    });
+    callbacks.check_already_synced();
+}
+
+/// Locate and load the engine for `host`.
+fn find_engine(host: HostRef) -> Result<Engine, LoadError> {
+    let over = std::env::var(engine_loader::ENGINE_ENV).ok();
+    let bundle = host.bundle_dir();
+    let image = engine_loader::plugin_image_path();
+    let path = engine_loader::locate(over.as_deref(), bundle.as_deref(), image.as_deref())?;
+    tracing::info!(path = %path.display(), "loading Swimble engine");
+    engine_loader::load(&path)
+}
+
+/// Hand the worker's launch target (what the companion app would get) to
+/// the engine. Asynchronous: the engine connects on its own threads.
+fn start_engine(
+    engine: &Engine,
+    worker: &Worker,
+    host: HostRef,
+    plugin_id: u32,
+) -> Result<(), LoadError> {
+    let target = worker.launch_target().ok_or(LoadError::NoIpc)?;
+    let url = CString::new(target.to_url()).map_err(|_| LoadError::NoIpc)?;
+    let version = CString::new(env!("CARGO_PKG_VERSION")).unwrap_or_default();
+    let init = mvid_engine_abi::MvidEngineInit {
+        struct_size: mvid_engine_abi::MvidEngineInit::SIZE,
+        abi: mvid_engine_abi::MVID_ENGINE_ABI_VERSION,
+        launch_url: url.as_ptr(),
+        host: host.as_ptr().cast(),
+        host_pid: std::process::id(),
+        plugin_id,
+        plugin_version: version.as_ptr(),
+    };
+    engine.start(&init)
+}
+
+/// A Swimble event (on plugin-main) for the running engine, if any.
+///
+/// # Safety
+/// `event` is the host's `const SwimbleEvent *`, within `on_host_event`.
+pub(crate) unsafe fn forward_host_event(event: *const c_void) {
+    let engine = match state().as_ref().map(|s| s.mode) {
+        Some(Mode::SwimbleEngine { engine, .. }) => engine,
+        _ => return,
+    };
+    // SAFETY: see the function docs.
+    unsafe { engine.on_host_event(event) };
+}
+
+/// The current mode (`None` before `mumble_init` / after `mumble_shutdown`).
+pub fn current_mode() -> Option<Mode> {
+    state().as_ref().map(|s| s.mode)
 }
 
 /// Stop the worker (bounded wait) and release everything.
@@ -148,9 +534,23 @@ pub extern "C" fn mumble_shutdown() {
         // From here on the worker's API calls fail fast instead of queueing to
         // the main thread (which is busy running this function).
         ffi_api::set_enabled(false);
+        // Before taking the state: a fallback in progress finishes first.
+        stop_watchdog();
         let taken = state().take();
         if let Some(mut s) = taken {
             drop(s.callbacks);
+            match s.mode {
+                Mode::Mumble => {}
+                Mode::SwimbleEngine { engine, .. } => {
+                    // First, so the engine says Bye to the still running worker.
+                    if engine.stop(ENGINE_STOP_WAIT) {
+                        tracing::info!("Swimble engine stopped");
+                    } else {
+                        tracing::warn!("Swimble engine did not stop in time; detached");
+                    }
+                }
+                Mode::SwimbleFallback { host } => host.clear_fallback_page(),
+            }
             let stopped = s.worker.shutdown(SHUTDOWN_WAIT);
             if stopped {
                 tracing::info!("worker shutdown complete");
@@ -394,10 +794,106 @@ fn fmt_version(v: mumble_version_t) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn catch_up_waits_for_the_engine_briefly() {
+        assert!(!catch_up_due(false, Duration::ZERO));
+        assert!(catch_up_due(true, Duration::ZERO));
+        assert!(!catch_up_due(
+            false,
+            ENGINE_CATCH_UP_WAIT - Duration::from_millis(1)
+        ));
+        assert!(catch_up_due(false, ENGINE_CATCH_UP_WAIT));
+        // Well inside the watchdog's grace: the fallback never races it.
+        assert!(ENGINE_CATCH_UP_WAIT < ENGINE_CONNECT_GRACE);
+    }
+
+    #[test]
+    fn conn_watch_gives_up_after_the_grace() {
+        let t0 = Instant::now();
+        let g = Duration::from_secs(10);
+        let mut w = ConnWatch::new(g, t0);
+        assert_eq!(w.check(false, t0 + Duration::from_secs(9)), None);
+        assert_eq!(
+            w.check(false, t0 + g),
+            Some("the video engine did not connect")
+        );
+        let mut w = ConnWatch::new(g, t0);
+        assert_eq!(w.check(true, t0 + Duration::from_secs(5)), None);
+        // Measured from the last time it was up.
+        assert_eq!(w.check(false, t0 + Duration::from_secs(14)), None);
+        assert_eq!(w.check(true, t0 + Duration::from_secs(60)), None);
+        assert_eq!(
+            w.check(false, t0 + Duration::from_secs(70)),
+            Some("the video engine stopped")
+        );
+    }
+
     fn wrapper_str(w: MumbleStringWrapper) -> String {
         // SAFETY: static strings with the given size.
         let bytes = unsafe { std::slice::from_raw_parts(w.data as *const u8, w.size) };
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn engine_needs_ui_and_video_grants() {
+        let both = sw::SWIMBLE_CAP_UI | sw::SWIMBLE_CAP_VIDEO;
+        assert_eq!(missing_caps(both), None);
+        assert_eq!(missing_caps(sw::SWIMBLE_CAP_ALL_V1), None);
+        assert_eq!(missing_caps(sw::SWIMBLE_CAP_VIDEO), Some("ui"));
+        assert_eq!(missing_caps(sw::SWIMBLE_CAP_UI), Some("video"));
+        assert_eq!(missing_caps(0), Some("ui and video"));
+        assert_eq!(
+            missing_caps(sw::SWIMBLE_CAP_ALL_V1 & !sw::SWIMBLE_CAP_UI),
+            Some("ui")
+        );
+    }
+
+    #[test]
+    fn engine_config_differs_from_stock_only_where_intended() {
+        let config = Config::from_lookup(|k| match k {
+            "MVID_AUTOSTART" => Some("1".into()),
+            "MVID_APP" => Some("/x/mvid-app".into()),
+            "USER" => Some("bob".into()),
+            "MVID_INSTALL_URL" => Some("https://example.org/mvid".into()),
+            _ => None,
+        });
+        let stock = stock_worker_config(&config);
+        assert_eq!(stock.core.autostart, Some(true));
+        assert_eq!(
+            stock.app_path.as_deref(),
+            Some(std::path::Path::new("/x/mvid-app"))
+        );
+        assert_eq!(stock.socket_user, "bob");
+        assert_eq!(stock.discovery_dir, crate::discovery::default_dir());
+        assert_eq!(
+            stock.core.autostart_flag,
+            crate::config::autostart_flag_path()
+        );
+        let engine = engine_worker_config(&config);
+        assert_eq!(engine.core.autostart, Some(false), "never launch the app");
+        assert_eq!(engine.core.autostart_flag, None);
+        assert_eq!(engine.app_path, None);
+        assert_eq!(engine.discovery_dir, None, "no discovery file");
+        assert_eq!(engine.socket_user, stock.socket_user);
+        assert_eq!(engine.max_instances, stock.max_instances);
+        assert_eq!(engine.auth_timeout, stock.auth_timeout);
+        assert_eq!(engine.core.install_url, stock.core.install_url);
+        assert_eq!(engine.core.mumble_pid, std::process::id());
+    }
+
+    #[test]
+    fn swimble_exports_have_the_header_signatures() {
+        let _: crate::ffi_swimble::swimble_plugin_abi_version_fn = {
+            unsafe extern "C" fn f() -> u32 {
+                crate::swimble::swimble_plugin_abi_version()
+            }
+            f
+        };
+        let _: crate::ffi_swimble::swimble_plugin_attach_fn = crate::swimble::swimble_plugin_attach;
+        assert_eq!(
+            crate::swimble::swimble_plugin_abi_version(),
+            crate::ffi_swimble::SWIMBLE_EXT_ABI_VERSION
+        );
     }
 
     #[test]

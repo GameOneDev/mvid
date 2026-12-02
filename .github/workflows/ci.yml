@@ -20,7 +20,7 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   # Crates that do not pull in libwebrtc: cheap to build everywhere.
-  CORE_CRATES: -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-bridge -p mvid-devserver
+  CORE_CRATES: -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-engine-abi -p mvid-bridge -p mvid-devserver
   # Must match the LLVM that livekit/rust-sdks' CI installs (webrtc-sys needs
   # clang >= 21 on Linux; Ubuntu 24.04 ships 18).
   LLVM_VERSION: "21.1.8"
@@ -64,7 +64,8 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils
           xmllint --noout packaging/macos/entitlements.plist
           sed -e 's/@[A-Z_]*@/x/g' packaging/macos/Info.plist.in | xmllint --noout -
-          sed -e 's/@VERSION@/0.0.0/; s/@ASSETS@//' packaging/plugin/manifest.xml.in | xmllint --noout -
+          sed -e 's/@VERSION@/0.0.0/; s/@ASSETS@//; s/@ENGINE_SHA256@/0000000000000000000000000000000000000000000000000000000000000000/' \
+            packaging/plugin/manifest.xml.in | xmllint --noout -
 
   check:
     name: clippy + test core (${{ matrix.os }})
@@ -99,6 +100,38 @@ jobs:
       - name: plugin builds for x86_64 macOS (Mumble may be Intel-only)
         if: runner.os == 'macOS'
         run: cargo build --locked -p mvid-plugin --target x86_64-apple-darwin
+      # rustc links x86_64 Linux with its bundled rust-lld; distro builds and
+      # the linux-arm64 release leg use the system linker (GNU ld/bfd), which
+      # rejects link arguments lld accepts (e.g. a second version script).
+      - name: plugin links with the system linker (GNU ld)
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -Clinker-features=-lld -Clink-self-contained=-linker
+          CARGO_TARGET_DIR: target/bfd
+        run: cargo build --locked --release -p mvid-plugin
+      # The library stock Mumble loads: exports only mumble_*/swimble_plugin_*,
+      # no libwebrtc linked or inside, a size budget, and (macOS) no static
+      # initialisers. Release build, universal on macOS, as shipped.
+      - name: plugin release build + binary gates
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash scripts/build-plugin.sh
+          bash scripts/check-plugin-binary.sh
+      # The bundle with and without the Swimble engine. A stand-in file plays
+      # the engine (the real one is built in the workspace job on macOS):
+      # this checks the manifest rendering, the sha256 and the lite bundle.
+      - name: plugin bundle (lite and with engine)
+        if: runner.os == 'Linux'
+        run: |
+          MVID_PACKAGE_ENGINE=0 bash scripts/package-plugin.sh --out dist/lite.mumble_plugin
+          bash scripts/check-plugin-bundle.sh --lite dist/lite.mumble_plugin
+          mkdir -p dist/plugin/macos-universal
+          head -c 1048576 /dev/urandom > dist/plugin/macos-universal/libmvid_engine.dylib
+          cp LICENSE dist/plugin/macos-universal/LICENSE-libwebrtc.md
+          MVID_PACKAGE_ENGINE=1 bash scripts/package-plugin.sh --out dist/engine.mumble_plugin
+          bash scripts/check-plugin-bundle.sh --engine dist/engine.mumble_plugin
+          rm -rf dist/plugin/macos-universal
 
   # The whole workspace, including mvid-app (libwebrtc) and the end-to-end
   # tests in mvid-e2e.
@@ -119,6 +152,8 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+          # x86_64 for the universal plugin in the Swimble test bundle.
+          targets: ${{ startsWith(matrix.os, 'macos') && 'x86_64-apple-darwin' || '' }}
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -176,6 +211,41 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test (workspace)
         run: cargo test --locked --workspace
+      # Feature unification turns mvid-app's gui/updater on in the workspace
+      # steps above; the gui-less mvid-app (what the Swimble engine links) and
+      # the engine against it are checked on their own here.
+      - name: clippy + test mvid-app without default features, engine alone
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked -p mvid-app --no-default-features --all-targets -- -D warnings
+          cargo test --locked -p mvid-app --no-default-features
+          cargo clippy --locked -p mvid-engine-swimble --all-targets -- -D warnings
+          cargo test --locked -p mvid-engine-swimble
+      # The Swimble engine (cdylib with libwebrtc), built on its own as it is
+      # shipped (release, strip -x, ad-hoc signed; this Mac's arch only, the
+      # release workflow builds it universal), then packaged with the plugin.
+      # build-engine.sh fails if the engine misses an mvid_engine_* export,
+      # links a dynamic libwebrtc or contains egui/winit (workspace build).
+      - name: Swimble engine (build + package)
+        if: runner.os == 'macOS'
+        env:
+          MVID_SIGN_IDENTITY: ""
+        run: |
+          bash scripts/build-engine.sh --host-only
+          bash scripts/build-plugin.sh
+          bash scripts/check-plugin-binary.sh
+          MVID_PACKAGE_ENGINE=1 bash scripts/package-plugin.sh --out dist/mvid-swimble-test.mumble_plugin
+          bash scripts/check-plugin-bundle.sh --engine dist/mvid-swimble-test.mumble_plugin
+          # Sizes for docs/ARCHITECTURE.md ("Swimble mode: sizes").
+          ls -l dist/plugin/macos-universal/ dist/mvid-swimble-test.mumble_plugin
+      - name: Upload Swimble test bundle (sizes)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: swimble-test-bundle-macos-${{ runner.arch }}
+          path: dist/mvid-swimble-test.mumble_plugin
+          retention-days: 7
+          if-no-files-found: error
 
   deny:
     name: cargo-deny
