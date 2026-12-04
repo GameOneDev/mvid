@@ -79,8 +79,13 @@ pub const SWIMBLE_SERVICE_STORAGE: &CStr = c"swimble.storage";
 pub const SWIMBLE_SERVICE_PERMISSIONS: &CStr = c"swimble.permissions";
 pub const SWIMBLE_SERVICE_VIDEO: &CStr = c"swimble.video";
 pub const SWIMBLE_SERVICE_CAPTURE: &CStr = c"swimble.capture";
-/// Every service in this header is at version 1.
+/// Every service the engine uses is at version 1, except `swimble.ui`
+/// ([`SWIMBLE_SERVICE_UI_VERSION`]). The engine always requests version 1.
 pub const SWIMBLE_SERVICE_VERSION_1: u32 = 1;
+/// `SWIMBLE_SERVICE_UI_VERSION`: version 2 keeps the v1 vtable and adds sui
+/// fields (native video player, filled/clickable badges) and the
+/// `"presentation"` window option.
+pub const SWIMBLE_SERVICE_UI_VERSION: u32 = 2;
 
 /// `SwimbleStr`: borrowed UTF-8, not necessarily NUL-terminated.
 #[repr(C)]
@@ -589,7 +594,10 @@ int main(void) {
             ("SWIMBLE_CONN_DISCONNECTED", SWIMBLE_CONN_DISCONNECTED),
             ("SWIMBLE_SERVICE_CORE_VERSION", v1),
             ("SWIMBLE_SERVICE_CONNECTIONS_VERSION", v1),
-            ("SWIMBLE_SERVICE_UI_VERSION", v1),
+            (
+                "SWIMBLE_SERVICE_UI_VERSION",
+                SWIMBLE_SERVICE_UI_VERSION.into(),
+            ),
             ("SWIMBLE_SERVICE_SETTINGS_VERSION", v1),
             ("SWIMBLE_SERVICE_PROMPTS_VERSION", v1),
             ("SWIMBLE_SERVICE_NOTIFY_VERSION", v1),

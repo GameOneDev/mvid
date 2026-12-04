@@ -157,7 +157,7 @@ impl HostRef {
     }
 
     fn ui(&self) -> Option<&'static sw::SwimbleUiV1> {
-        self.service(sw::SWIMBLE_SERVICE_UI, sw::SWIMBLE_SERVICE_UI_VERSION)
+        self.service(sw::SWIMBLE_SERVICE_UI, sw::SWIMBLE_SERVICE_UI_MIN_VERSION)
     }
 
     /// Show "Native video unavailable: `reason`; using the mvid companion

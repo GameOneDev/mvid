@@ -70,6 +70,8 @@ pub struct HostApi {
     core: Option<&'static SwimbleCoreV1>,
     connections: Option<&'static SwimbleConnectionsV1>,
     ui: Option<&'static SwimbleUiV1>,
+    /// The `swimble.ui` version get_service reported (0 when missing).
+    ui_version: u32,
     settings: Option<&'static SwimbleSettingsV1>,
     prompts: Option<&'static SwimblePromptsV1>,
     notify: Option<&'static SwimbleNotifyV1>,
@@ -121,9 +123,9 @@ impl HostApi {
         // SAFETY: see the function docs.
         let h = unsafe { &*raw };
         let get = h.get_service;
-        let service = |name: &CStr| -> *const c_void {
+        let service_v = |name: &CStr| -> (*const c_void, u32) {
             let Some(get) = get else {
-                return std::ptr::null();
+                return (std::ptr::null(), 0);
             };
             let mut vt: *const c_void = std::ptr::null();
             let mut ver = 0u32;
@@ -137,12 +139,14 @@ impl HostApi {
                     &mut ver,
                 )
             };
-            if st == SWIMBLE_OK {
-                vt
+            if st == SWIMBLE_OK && !vt.is_null() {
+                (vt, ver)
             } else {
-                std::ptr::null()
+                (std::ptr::null(), 0)
             }
         };
+        let service = |name: &CStr| service_v(name).0;
+        let (ui, ui_version) = service_v(SWIMBLE_SERVICE_UI);
         // SAFETY: a vtable returned by get_service is static, starts with
         // struct_size and has the layout of the named service.
         unsafe fn tbl<T>(p: *const c_void) -> Option<&'static T> {
@@ -154,7 +158,8 @@ impl HostApi {
                 raw,
                 core: tbl(service(SWIMBLE_SERVICE_CORE)),
                 connections: tbl(service(SWIMBLE_SERVICE_CONNECTIONS)),
-                ui: tbl(service(SWIMBLE_SERVICE_UI)),
+                ui: tbl(ui),
+                ui_version,
                 settings: tbl(service(SWIMBLE_SERVICE_SETTINGS)),
                 prompts: tbl(service(SWIMBLE_SERVICE_PROMPTS)),
                 notify: tbl(service(SWIMBLE_SERVICE_NOTIFY)),
@@ -238,6 +243,18 @@ impl HostApi {
     }
 
     // ---------------------------------------------------------------- ui
+
+    /// The `swimble.ui` version the host offers (0 when missing). The
+    /// engine requests version 1; version-2 sui features are used only when
+    /// this is at least 2.
+    pub fn ui_version(&self) -> u32 {
+        self.ui_version
+    }
+
+    /// Whether the host's `swimble.ui` is version 2 or later.
+    pub fn ui_v2(&self) -> bool {
+        self.ui_version >= 2
+    }
 
     pub fn set_tree(&self, slot: &str, json: &str) -> HostResult<()> {
         let f = func!(self.ui, SwimbleUiV1, set_tree)?;

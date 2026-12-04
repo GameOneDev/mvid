@@ -7,8 +7,8 @@ from the Swimble repository: the **Swimble Extension ABI, version 1.0**
 | | |
 |---|---|
 | Source | Swimble `rust-core/include/swimble_plugin.h` |
-| Swimble commit | `b5e4d5e11237b92ba1d6e70d0dca5640d78d4a79` (2026-12-02) |
-| sha256 | `9bfb860f7a0cb0215d5ae60dc10b2898ff7416157d84a06fb37d1db5c4962ec1` |
+| Swimble commit | `42d6a1d111352b33a74c7a9367b0675d6a0dc91d` (2026-12-04) plus the `swimble.ui` version 2 additions (`SWIMBLE_SERVICE_UI_VERSION 2u`) |
+| sha256 | `031a263cfb43d701ea39c67975b1fcbc90cab064ecbb4e37f936cc57f9f97794` |
 | License | MIT (see the header's SPDX line and notice) |
 
 Used by `crates/mvid-plugin`: `src/ffi_swimble.rs` holds hand-written

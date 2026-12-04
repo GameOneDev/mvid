@@ -6,7 +6,10 @@
 //! Ported from Swimble's validator (`plugin_host/ext/ui_tree.rs`): the size,
 //! depth, node, string and id caps, the required fields of known node types,
 //! and the menu-slot rule (only `button`, `toggle`, `menu`, `divider` and
-//! `label` render in `user_menu`, `channel_menu`, `app_menu`, `menubar`).
+//! `label` render in `user_menu`, `channel_menu`, `app_menu`, `menubar`),
+//! plus the `swimble.ui` version 2 additions: a `video` node's native
+//! player fields (`controls`, `title`, `subtitle`, `live`, `volume`,
+//! `volume_max`, `muted`, `stats`, `menu`) and a badge's `style`.
 
 use std::collections::HashSet;
 
@@ -18,6 +21,13 @@ pub const MAX_DEPTH: usize = 32;
 pub const MAX_NODES: usize = 4096;
 pub const MAX_STRING: usize = 64 * 1024;
 pub const MAX_ID: usize = 128;
+/// Most `stats` entries of a `video` node (service v2).
+pub const MAX_VIDEO_STATS: usize = 32;
+pub const MAX_STAT_LABEL: usize = 128;
+pub const MAX_STAT_VALUE: usize = 1024;
+/// Node types allowed in a `video` node's `menu` (and nested menus there).
+const VIDEO_MENU_NODES: &[&str] = &["button", "toggle", "picker", "divider", "menu"];
+const BADGE_STYLES: &[&str] = &["tinted", "filled"];
 
 const INTERACTIVE: &[&str] = &[
     "toggle",
@@ -82,6 +92,12 @@ struct Walker {
 
 impl Walker {
     fn node(&mut self, v: &Value, depth: usize) -> Result<(), String> {
+        self.node_in(v, depth, false)
+    }
+
+    /// `in_video_menu`: the node sits (directly or nested) in a `video`
+    /// node's `menu`, where only [`VIDEO_MENU_NODES`] are allowed.
+    fn node_in(&mut self, v: &Value, depth: usize, in_video_menu: bool) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err(format!("depth exceeds {MAX_DEPTH}"));
         }
@@ -97,6 +113,9 @@ impl Walker {
         check_strings(obj)?;
         if self.menu && !MENU_NODES.contains(&ty) {
             return Err(format!("{ty} does not render in a menu slot"));
+        }
+        if in_video_menu && !VIDEO_MENU_NODES.contains(&ty) {
+            return Err(format!("{ty} is not allowed in a video menu"));
         }
         match obj.get("id") {
             None | Some(Value::Null) => {
@@ -125,7 +144,17 @@ impl Walker {
                 .ok_or_else(|| format!("{ty} needs finite number \"{k}\""))
         };
         match ty {
-            "label" | "markdown" | "badge" => need_str("text")?,
+            "label" | "markdown" => need_str("text")?,
+            "badge" => {
+                need_str("text")?;
+                match obj.get("style") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(st)) if BADGE_STYLES.contains(&st.as_str()) => {}
+                    Some(_) => {
+                        return Err("badge \"style\" must be \"tinted\" or \"filled\"".into());
+                    }
+                }
+            }
             "image" => need_str("symbol")?,
             "toggle" | "button" | "stepper" | "menu" => need_str("label")?,
             "link" => {
@@ -155,6 +184,7 @@ impl Walker {
                 obj.get("surface_id")
                     .and_then(Value::as_u64)
                     .ok_or("video needs integer \"surface_id\"")?;
+                self.video_player(obj, depth)?;
             }
             _ => {}
         }
@@ -165,10 +195,74 @@ impl Walker {
         }
         match obj.get("children") {
             None | Some(Value::Null) => Ok(()),
-            Some(Value::Array(children)) => {
-                children.iter().try_for_each(|c| self.node(c, depth + 1))
-            }
+            Some(Value::Array(children)) => children
+                .iter()
+                .try_for_each(|c| self.node_in(c, depth + 1, in_video_menu)),
             Some(_) => Err("\"children\" must be an array".into()),
+        }
+    }
+
+    /// The native player fields of a `video` node (service v2).
+    fn video_player(&mut self, obj: &Map<String, Value>, depth: usize) -> Result<(), String> {
+        let opt_bool = |k: &str| match obj.get(k) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("video \"{k}\" must be a bool")),
+        };
+        let opt_num = |k: &str| match obj.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(Some)
+                .ok_or_else(|| format!("video \"{k}\" must be a finite number")),
+        };
+        let controls = opt_bool("controls")?;
+        opt_bool("live")?;
+        opt_bool("muted")?;
+        for k in ["title", "subtitle"] {
+            match obj.get(k) {
+                None | Some(Value::Null) | Some(Value::String(_)) => {}
+                Some(_) => return Err(format!("video \"{k}\" must be a string")),
+            }
+        }
+        if opt_num("volume_max")?.is_some_and(|m| m <= 0.0) {
+            return Err("video \"volume_max\" must be positive".into());
+        }
+        if let Some(v) = opt_num("volume")? {
+            if v < 0.0 {
+                return Err("video \"volume\" must not be negative".into());
+            }
+            if controls && obj.get("id").and_then(Value::as_str).is_none() {
+                return Err("video with controls and \"volume\" needs an \"id\"".into());
+            }
+        }
+        match obj.get("stats") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(stats)) => {
+                if stats.len() > MAX_VIDEO_STATS {
+                    return Err(format!("more than {MAX_VIDEO_STATS} video stats"));
+                }
+                for st in stats {
+                    let (Some(label), Some(value)) = (
+                        st.get("label").and_then(Value::as_str),
+                        st.get("value").and_then(Value::as_str),
+                    ) else {
+                        return Err("video stats entry needs string \"label\" and \"value\"".into());
+                    };
+                    if label.len() > MAX_STAT_LABEL || value.len() > MAX_STAT_VALUE {
+                        return Err("video stats entry too long".into());
+                    }
+                }
+            }
+            Some(_) => return Err("video \"stats\" must be an array".into()),
+        }
+        match obj.get("menu") {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .try_for_each(|c| self.node_in(c, depth + 1, true)),
+            Some(_) => Err("video \"menu\" must be an array".into()),
         }
     }
 }
@@ -279,6 +373,48 @@ mod tests {
                 json!({"type":"vstack","children":[{"type":"button","id":"b","label":"Watch"}]})
             )
             .is_ok()
+        );
+        // Service v2: the native video player and badge styles.
+        let player = |extra: Value| {
+            let mut v = json!({"type":"video","surface_id":1,"controls":true});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ok("window:viewer", v)
+        };
+        assert!(
+            player(
+                json!({"id":"v","volume":1.0,"volume_max":2.0,"muted":false,"live":true,
+            "title":"t","subtitle":"s","stats":[{"label":"a","value":"b"}],
+            "menu":[{"type":"button","id":"b","label":"Stop"},{"type":"divider"}]})
+            )
+            .is_ok()
+        );
+        assert!(player(json!({"volume":1.0})).is_err(), "volume needs an id");
+        assert!(player(json!({"id":"v","live":"yes"})).is_err());
+        assert!(player(json!({"id":"v","stats":[{"label":"a","value":1}]})).is_err());
+        let many: Vec<Value> = (0..=MAX_VIDEO_STATS)
+            .map(|i| json!({"label":i.to_string(),"value":"x"}))
+            .collect();
+        assert!(player(json!({"id":"v","stats":many})).is_err());
+        assert!(player(json!({"id":"v","menu":[{"type":"label","text":"x"}]})).is_err());
+        assert!(
+            player(json!({"id":"v","menu":[{"type":"button","id":"v","label":"x"}]})).is_err(),
+            "menu ids count toward uniqueness"
+        );
+        assert!(
+            ok(
+                "user_decoration",
+                json!({"type":"badge","text":"LIVE","style":"filled"})
+            )
+            .is_ok()
+        );
+        assert!(
+            ok(
+                "user_decoration",
+                json!({"type":"badge","text":"LIVE","style":"loud"})
+            )
+            .is_err()
         );
         // Depth.
         let mut deep = json!({"type":"label","text":"x"});

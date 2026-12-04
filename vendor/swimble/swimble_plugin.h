@@ -447,7 +447,7 @@ typedef struct SwimblePluginV1 {
 #define SWIMBLE_SERVICE_CORE_VERSION 1u
 #define SWIMBLE_SERVICE_CONNECTIONS_VERSION 1u
 #define SWIMBLE_SERVICE_NET_VERSION 1u
-#define SWIMBLE_SERVICE_UI_VERSION 1u
+#define SWIMBLE_SERVICE_UI_VERSION 2u
 #define SWIMBLE_SERVICE_SETTINGS_VERSION 1u
 #define SWIMBLE_SERVICE_PROMPTS_VERSION 1u
 #define SWIMBLE_SERVICE_NOTIFY_VERSION 1u
@@ -563,6 +563,16 @@ typedef struct SwimbleNetV1 {
  * Every call needs CAP_UI. Trees are capped (256 KiB JSON, depth 32,
  * 4096 nodes); larger trees return SWIMBLE_TOO_LARGE.
  * Interaction comes back as SWIMBLE_EV_UI.
+ *
+ * Version 2 (SWIMBLE_SERVICE_UI_VERSION 2) keeps this vtable unchanged and
+ * adds, still inside "sui/1" (old hosts ignore unknown fields):
+ *   - video node native player chrome: "controls", "title", "subtitle",
+ *     "live", "volume", "volume_max", "muted", "stats", "menu";
+ *   - badge "style": "tinted" (default) | "filled", and clickable badges and
+ *     images (with an "id") in the user/channel decoration slots;
+ *   - the open_window option "presentation" (see below).
+ * get_service returns the version actually offered: request min_version 1
+ * and use version-2 features only when *out_version >= 2.
  */
 typedef struct SwimbleUiV1 {
 	uint32_t struct_size;
@@ -574,7 +584,16 @@ typedef struct SwimbleUiV1 {
 	swimble_status_t(SWIMBLE_CALL *clear_tree)(const void *host, SwimbleStr slot);
 	/**
 	 * Open (or bring to front) the window whose tree lives in "window:<window_id>".
-	 * `json_options`: {"title","width","height","resizable","floating"}.
+	 * `json_options`: {"title","width","height","resizable","floating",
+	 * "presentation"}. Unknown keys are ignored; a known key with a wrong type
+	 * or value is SWIMBLE_INVALID_ARG.
+	 * "presentation" (version 2): "window" (default) = a separate window;
+	 * "stage" = a dockable presentation the user controls: docked in the stage
+	 * area of the server window the plugin is bound to (else the focused one),
+	 * minimized to an in-window picture-in-picture panel, or popped out as a
+	 * separate window. The host remembers the user's last mode per window id.
+	 * Closing it in any mode is reported like closing the window; close_window
+	 * closes it in any mode.
 	 */
 	swimble_status_t(SWIMBLE_CALL *open_window)(const void *host, SwimbleStr window_id, SwimbleStr json_options);
 	/** Close a window opened with open_window. The tree is kept. */

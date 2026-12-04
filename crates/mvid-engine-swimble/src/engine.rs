@@ -435,6 +435,9 @@ fn run(args: StartArgs, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>) {
     };
 
     let mut conn: Option<i32> = host.bound_connection().ok().filter(|c| *c >= 0);
+    // swimble.ui v2: native video player, LIVE badges, stage viewer.
+    let ui_v2 = host.ui_v2();
+    tracing::info!(ui_version = host.ui_version(), "Swimble UI service version");
     let mut vm = handle.shared.vm.lock().clone();
     let send = |c: UiCommand| {
         let _ = handle.cmd.send(c);
@@ -456,9 +459,18 @@ fn run(args: StartArgs, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>) {
                     conn,
                     surfaces: sink.surfaces(),
                     video_denied: sink.denied(),
+                    ui_v2,
+                    stats: if ui_v2 && ui.wants_stats() {
+                        handle.shared.stats.lock().clone()
+                    } else {
+                        HashMap::new()
+                    },
                 };
                 let failed = apply(&host, ui.render(&vm, &ctx));
                 retry_at = ui.failed(&failed).then(|| Instant::now() + TICK);
+                if let Some(tiles) = ui.take_stats_wanted() {
+                    send(UiCommand::SetStatsWanted(tiles));
+                }
                 prompts.sync(&host, &vm);
                 chip.sync(&host, &vm);
             }
@@ -466,6 +478,9 @@ fn run(args: StartArgs, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>) {
                 Ok(m) => m,
                 Err(RecvTimeoutError::Timeout) => {
                     prompts.sync(&host, &vm);
+                    // The players' debug info: the controller's latest
+                    // statistics (only changed trees are sent).
+                    refresh = ui.wants_stats();
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {

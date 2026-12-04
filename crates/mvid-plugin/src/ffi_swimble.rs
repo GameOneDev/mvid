@@ -88,8 +88,12 @@ pub const SWIMBLE_SERVICE_CORE: &CStr = c"swimble.core";
 pub const SWIMBLE_SERVICE_UI: &CStr = c"swimble.ui";
 /// `SWIMBLE_SERVICE_CORE_VERSION`.
 pub const SWIMBLE_SERVICE_CORE_VERSION: u32 = 1;
-/// `SWIMBLE_SERVICE_UI_VERSION`.
-pub const SWIMBLE_SERVICE_UI_VERSION: u32 = 1;
+/// `SWIMBLE_SERVICE_UI_VERSION` (the header's current version; requests
+/// ask for [`SWIMBLE_SERVICE_UI_MIN_VERSION`] so older hosts still work).
+pub const SWIMBLE_SERVICE_UI_VERSION: u32 = 2;
+/// The `swimble.ui` version the plugin requests: version 1 (the vtable it
+/// uses is unchanged in later versions).
+pub const SWIMBLE_SERVICE_UI_MIN_VERSION: u32 = 1;
 /// `SWIMBLE_SERVICE_PERMISSIONS`.
 pub const SWIMBLE_SERVICE_PERMISSIONS: &CStr = c"swimble.permissions";
 /// `SWIMBLE_SERVICE_PERMISSIONS_VERSION`.
