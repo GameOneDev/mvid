@@ -1,0 +1,116 @@
+name: Build plugin (test)
+
+# Manual test build of the Mumble plugin bundle (.mumble_plugin): no license
+# report, no signing, no release. Platform libraries are built like in
+# release.yml, then packaged by scripts/package-plugin.sh.
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux-x64:
+        description: Linux x64 library
+        type: boolean
+        default: true
+      linux-arm64:
+        description: Linux arm64 library
+        type: boolean
+        default: true
+      windows:
+        description: Windows x64 library
+        type: boolean
+        default: true
+      macos:
+        description: macOS universal library
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-plugin-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  MVID_INSTALL_URL: https://github.com/${{ github.repository }}/releases/latest
+  # Must match ci.yml / release.yml.
+  LLVM_VERSION: "21.1.8"
+  MVID_STRICT_NOTICES: "0"
+
+jobs:
+  matrix:
+    name: select platforms
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.m.outputs.include }}
+    steps:
+      - id: m
+        env:
+          MACOS: ${{ inputs.macos }}
+          LINUX_X64: ${{ inputs.linux-x64 }}
+          LINUX_ARM64: ${{ inputs.linux-arm64 }}
+          WINDOWS: ${{ inputs.windows }}
+        run: |
+          items=()
+          [ "$MACOS" = true ] && items+=('{"name":"macos-universal","os":"macos-15"}')
+          # Ubuntu 22.04: older glibc (2.35) so the plugin loads on more distros.
+          [ "$LINUX_X64" = true ] && items+=('{"name":"linux-x64","os":"ubuntu-22.04"}')
+          [ "$LINUX_ARM64" = true ] && items+=('{"name":"linux-arm64","os":"ubuntu-22.04-arm"}')
+          [ "$WINDOWS" = true ] && items+=('{"name":"windows-x64","os":"windows-2022"}')
+          if [ "${#items[@]}" -eq 0 ]; then
+            echo "::error::select at least one platform"
+            exit 1
+          fi
+          echo "include=[$(IFS=,; echo "${items[*]}")]" >> "$GITHUB_OUTPUT"
+
+  plugin:
+    name: plugin (${{ matrix.name }})
+    needs: matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - name: build plugin
+        shell: bash
+        env:
+          MVID_SIGN_IDENTITY: ""
+        run: bash scripts/build-plugin.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: plugin-${{ matrix.name }}
+          path: dist/plugin/
+          if-no-files-found: error
+
+  plugin-bundle:
+    name: package .mumble_plugin
+    needs: plugin
+    if: ${{ !cancelled() && needs.plugin.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: version
+        run: |
+          . scripts/lib.sh
+          echo "VERSION=$(workspace_version)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: plugin-*
+          path: dist/plugin
+          merge-multiple: true
+      - run: find dist/plugin -type f -print
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils zip
+      - run: bash scripts/package-plugin.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: plugin
+          path: dist/mvid-${{ env.VERSION }}.mumble_plugin
+          if-no-files-found: error
