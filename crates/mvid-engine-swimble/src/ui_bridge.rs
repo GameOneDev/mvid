@@ -954,7 +954,7 @@ pub fn viewer_tree_v2(
         };
         let mut video = json!({"type":"video","id":format!("tile.{id}.video"),
             "surface_id":surface,"fit":"fit","controls":true,"title":t.label,
-            "live":!local,"menu":[stop]});
+            "live":!local,"actions":[stop]});
         if let Some(st) = &t.status {
             video["subtitle"] = json!(st);
         }
@@ -1738,7 +1738,7 @@ mod tests {
         if v.get("id").and_then(Value::as_str) == Some(id) {
             return Some(v);
         }
-        for key in ["children", "menu"] {
+        for key in ["children", "menu", "actions"] {
             if let Some(c) = v.get(key).and_then(Value::as_array) {
                 for c in c {
                     if let Some(f) = find(c, id) {
@@ -1942,7 +1942,7 @@ mod tests {
         assert_eq!(v["volume_max"], 2.0);
         assert_eq!(v["muted"], false);
         assert_eq!(
-            v["menu"],
+            v["actions"],
             json!([{"type":"button","id":"tile.r17.screen.stop","label":"Stop watching",
                     "symbol":"xmark.circle","role":"cancel"}])
         );
@@ -1991,9 +1991,9 @@ mod tests {
         let v = find(&viewer, "tile.local.camera.video").unwrap();
         assert_eq!(v["live"], false);
         assert!(v.get("volume").is_none());
-        assert_eq!(v["menu"][0]["id"], "tile.local.camera.stop");
-        assert_eq!(v["menu"][0]["label"], "Stop sharing");
-        assert_eq!(v["menu"][0]["role"], "destructive");
+        assert_eq!(v["actions"][0]["id"], "tile.local.camera.stop");
+        assert_eq!(v["actions"][0]["label"], "Stop sharing");
+        assert_eq!(v["actions"][0]["role"], "destructive");
 
         // No surface yet: progress and a Stop button.
         assert!(find(&viewer, "tile.r18.camera.wait").is_some());

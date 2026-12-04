@@ -9,7 +9,7 @@
 //! `label` render in `user_menu`, `channel_menu`, `app_menu`, `menubar`),
 //! plus the `swimble.ui` version 2 additions: a `video` node's native
 //! player fields (`controls`, `title`, `subtitle`, `live`, `volume`,
-//! `volume_max`, `muted`, `stats`, `menu`) and a badge's `style`.
+//! `volume_max`, `muted`, `stats`, `menu`, `actions`) and a badge's `style`.
 
 use std::collections::HashSet;
 
@@ -27,6 +27,9 @@ pub const MAX_STAT_LABEL: usize = 128;
 pub const MAX_STAT_VALUE: usize = 1024;
 /// Node types allowed in a `video` node's `menu` (and nested menus there).
 const VIDEO_MENU_NODES: &[&str] = &["button", "toggle", "picker", "divider", "menu"];
+
+/// Most `actions` (control-bar buttons) of a `video` node (service v2).
+const MAX_VIDEO_ACTIONS: usize = 4;
 const BADGE_STYLES: &[&str] = &["tinted", "filled"];
 
 const INTERACTIVE: &[&str] = &[
@@ -258,11 +261,26 @@ impl Walker {
             Some(_) => return Err("video \"stats\" must be an array".into()),
         }
         match obj.get("menu") {
-            None | Some(Value::Null) => Ok(()),
+            None | Some(Value::Null) => {}
             Some(Value::Array(items)) => items
                 .iter()
-                .try_for_each(|c| self.node_in(c, depth + 1, true)),
-            Some(_) => Err("video \"menu\" must be an array".into()),
+                .try_for_each(|c| self.node_in(c, depth + 1, true))?,
+            Some(_) => return Err("video \"menu\" must be an array".into()),
+        }
+        match obj.get("actions") {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::Array(items)) => {
+                if items.len() > MAX_VIDEO_ACTIONS {
+                    return Err(format!("more than {MAX_VIDEO_ACTIONS} video actions"));
+                }
+                items.iter().try_for_each(|c| {
+                    if c.get("type").and_then(Value::as_str) != Some("button") {
+                        return Err("video \"actions\" may only hold buttons".to_string());
+                    }
+                    self.node_in(c, depth + 1, true)
+                })
+            }
+            Some(_) => Err("video \"actions\" must be an array".into()),
         }
     }
 }
@@ -398,6 +416,16 @@ mod tests {
             .collect();
         assert!(player(json!({"id":"v","stats":many})).is_err());
         assert!(player(json!({"id":"v","menu":[{"type":"label","text":"x"}]})).is_err());
+        assert!(
+            player(json!({"id":"v","actions":[{"type":"button","id":"s","label":"Stop","symbol":"xmark.circle"}]}))
+                .is_ok()
+        );
+        assert!(
+            player(
+                json!({"id":"v","actions":[{"type":"toggle","id":"t","label":"x","value":true}]})
+            )
+            .is_err()
+        );
         assert!(
             player(json!({"id":"v","menu":[{"type":"button","id":"v","label":"x"}]})).is_err(),
             "menu ids count toward uniqueness"
