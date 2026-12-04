@@ -532,6 +532,26 @@ fn live_badge_event(ev: &UiEvent, vm: &ViewModel) -> Vec<Action> {
 
 // --------------------------------------------------------------- helpers
 
+/// Remote tiles that may show video: watched, or still shared by their owner.
+/// A stream that is neither has ended, even if its track has not (yet).
+pub fn live_remote_tiles(vm: &ViewModel) -> HashSet<TileKey> {
+    let mut out: HashSet<TileKey> = watched(vm)
+        .into_iter()
+        .map(|(s, k)| TileKey::remote(s, k))
+        .collect();
+    for u in vm.users.iter().filter(|u| !u.is_local) {
+        for kind in KINDS {
+            if shares(vm, u.session, kind) {
+                out.insert(TileKey::remote(u.session, kind));
+            }
+        }
+    }
+    for (s, k) in &vm.sfu_available {
+        out.insert(TileKey::remote(*s, *k));
+    }
+    out
+}
+
 /// Whether another user shares `kind` (announced, or in the bridge's room).
 fn shares(vm: &ViewModel, session: u32, kind: StreamKind) -> bool {
     vm.users
@@ -679,10 +699,11 @@ pub fn tiles(vm: &ViewModel, surfaces: &[(TileKey, u64)]) -> Vec<Tile> {
         }
     }
     let mut keys = watched(vm);
-    // A stream still rendering after its watch state went away.
+    // A stream still rendering after its watch state went away (while its
+    // owner still shares it; see `remote_tile_alive`).
     keys.extend(surfaces.iter().filter_map(|(t, _)| match t.owner {
-        Owner::Remote(s) => Some((s, t.kind)),
-        Owner::Local => None,
+        Owner::Remote(s) if shares(vm, s, t.kind) => Some((s, t.kind)),
+        _ => None,
     }));
     for (session, kind) in sorted(keys) {
         let key = TileKey::remote(session, kind);

@@ -20,7 +20,7 @@
 //! bookkeeping happens under the lock (surface creation included: host calls
 //! never block).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -108,6 +108,11 @@ struct State {
     /// The connection surfaces are created for (-1 = none).
     conn: i32,
     stopped: bool,
+    /// Remote tiles that may have a surface (watched, or still shared);
+    /// `None` until the engine first says. Frames of other remote tiles are
+    /// dropped: a stream that ended without its track ending must not keep
+    /// (or bring back) a frozen last picture.
+    remote_allowed: Option<HashSet<TileKey>>,
 }
 
 /// Renders tiles to Swimble video surfaces.
@@ -227,6 +232,34 @@ impl SurfaceSink {
         }
     }
 
+    /// The remote tiles that may show video now (see `State::remote_allowed`).
+    /// Surfaces of other remote tiles end.
+    pub fn set_remote_allowed(&self, allowed: HashSet<TileKey>) {
+        let ended: Vec<(TileKey, u64)> = {
+            let mut st = self.state.lock();
+            let stale: Vec<TileKey> = st
+                .surfaces
+                .keys()
+                .filter(|t| matches!(t.owner, Owner::Remote(_)) && !allowed.contains(t))
+                .copied()
+                .collect();
+            st.remote_allowed = Some(allowed);
+            stale
+                .into_iter()
+                .filter_map(|t| st.surfaces.remove(&t).map(|s| (t, s.id)))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        for (tile, id) in ended {
+            tracing::info!(?tile, surface = id, "video surface ended (stream gone)");
+            let _ = self.host.end_surface(id);
+        }
+        self.demand.send_replace(());
+        (self.on_change)();
+    }
+
     /// `SWIMBLE_EV_SURFACE_VISIBILITY`.
     pub fn set_visible(&self, surface: u64, visible: bool) {
         let mut changed = false;
@@ -261,6 +294,14 @@ impl SurfaceSink {
         {
             let mut st = self.state.lock();
             if st.stopped || st.failed.contains_key(&tile) {
+                return None;
+            }
+            if matches!(tile.owner, Owner::Remote(_))
+                && st
+                    .remote_allowed
+                    .as_ref()
+                    .is_some_and(|a| !a.contains(&tile))
+            {
                 return None;
             }
             if let Some(s) = st.surfaces.get(&tile) {
@@ -469,6 +510,30 @@ mod tests {
         let (dy, _, _) = b.data_mut();
         dy.fill(y);
         b
+    }
+
+    #[test]
+    fn surfaces_of_streams_gone_end_and_stay_gone() {
+        let host = Arc::new(Rec::default());
+        let sink = SurfaceSink::new(host.clone(), Box::new(|| {}));
+        let alice = TileKey::remote(17, StreamKind::Screen);
+        let bob = TileKey::remote(18, StreamKind::Camera);
+        let me = TileKey::local(StreamKind::Screen);
+        sink.on_frame(alice, &frame(32, 18, 1));
+        sink.on_frame(bob, &frame(32, 18, 1));
+        sink.on_frame(me, &frame(32, 18, 1));
+        assert_eq!(sink.surfaces().len(), 3);
+        // Alice stopped sharing (her track has not ended): her surface ends,
+        // late frames do not bring it back; local previews are not affected.
+        sink.set_remote_allowed([bob].into());
+        assert_eq!(sink.surfaces(), vec![(me, 3), (bob, 2)]);
+        assert!(host.calls.lock().contains(&"end 1".to_string()));
+        sink.on_frame(alice, &frame(32, 18, 2));
+        assert!(!sink.surfaces().iter().any(|(t, _)| *t == alice));
+        // She shares again: a new surface.
+        sink.set_remote_allowed([alice, bob].into());
+        sink.on_frame(alice, &frame(32, 18, 3));
+        assert!(sink.surfaces().iter().any(|(t, s)| *t == alice && *s == 4));
     }
 
     #[test]

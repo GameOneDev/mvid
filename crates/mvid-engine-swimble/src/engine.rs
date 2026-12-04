@@ -455,6 +455,7 @@ fn run(args: StartArgs, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>) {
                 refresh = false;
                 sink.set_connection(conn);
                 sink.set_names(names(&vm));
+                sink.set_remote_allowed(crate::ui_bridge::live_remote_tiles(&vm));
                 let ctx = RenderCtx {
                     conn,
                     surfaces: sink.surfaces(),
