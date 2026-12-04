@@ -23,6 +23,10 @@ on:
         description: macOS universal library
         type: boolean
         default: true
+      swimble-engine:
+        description: Swimble video engine (macOS universal, needs macOS)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -84,6 +88,28 @@ jobs:
         env:
           MVID_SIGN_IDENTITY: ""
         run: bash scripts/build-plugin.sh
+      # Exports only mumble_*/swimble_plugin_*, no libwebrtc, size budget,
+      # no static initialisers (macOS).
+      - name: plugin binary gates
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/check-plugin-binary.sh
+      # Swimble engine (macOS universal, links libwebrtc), as in release.yml:
+      # shipped inside the same .mumble_plugin as swimble/libmvid_engine.dylib,
+      # which stock Mumble never extracts.
+      - name: Restore prebuilt libwebrtc (macOS)
+        if: runner.os == 'macOS' && inputs.swimble-engine
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-macOS-universal-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-macOS-universal-
+      - name: build Swimble engine (macOS, arm64 + x86_64)
+        if: runner.os == 'macOS' && inputs.swimble-engine
+        env:
+          MVID_SIGN_IDENTITY: ""
+        run: bash scripts/build-engine.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plugin-${{ matrix.name }}
@@ -108,7 +134,19 @@ jobs:
           merge-multiple: true
       - run: find dist/plugin -type f -print
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils zip
-      - run: bash scripts/package-plugin.sh
+      # With the engine selected (and macOS built) the bundle must contain it;
+      # otherwise it is the lite bundle, identical to stock.
+      - name: package
+        env:
+          WITH_ENGINE: ${{ inputs.macos && inputs.swimble-engine }}
+        run: |
+          if [ "$WITH_ENGINE" = true ]; then
+            MVID_PACKAGE_ENGINE=1 bash scripts/package-plugin.sh
+            bash scripts/check-plugin-bundle.sh --engine "dist/mvid-$VERSION.mumble_plugin"
+          else
+            MVID_PACKAGE_ENGINE=0 bash scripts/package-plugin.sh
+            bash scripts/check-plugin-bundle.sh --lite "dist/mvid-$VERSION.mumble_plugin"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plugin
