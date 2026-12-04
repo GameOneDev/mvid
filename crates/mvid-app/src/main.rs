@@ -180,7 +180,10 @@ fn main() -> ExitCode {
 
     // Update checks (window app only: headless runs and tests never contact
     // GitHub). The installation is looked at once, here.
+    #[cfg(feature = "updater")]
     let updates = (!args.headless).then(update_options);
+    #[cfg(not(feature = "updater"))]
+    let updates = None;
 
     let enter = rt.enter();
     let handle = core::spawn(CoreOptions {
@@ -200,10 +203,9 @@ fn main() -> ExitCode {
     if args.headless {
         // No window: nothing ever looks at the pixels, so frames are only
         // counted (for the logs), never converted.
-        handle
-            .shared
-            .frames
-            .set_visible_tiles(std::collections::HashMap::new());
+        if let Some(store) = &handle.shared.frame_store {
+            store.set_visible_tiles(std::collections::HashMap::new());
+        }
         let cmd = handle.cmd.clone();
         rt.spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
@@ -233,8 +235,10 @@ fn main() -> ExitCode {
     let cmd = handle.cmd.clone();
     // No display sleep / idle lock while somebody's video is on screen
     // (window only; headless returned above). Dropped (released) on quit.
+    // `core::spawn` always renders into its frame store.
+    let store = shared.frame_store.clone().expect("default frame store");
     let keep_awake =
-        mvid_app::keep_awake::spawn(shared.frames.remote_shown(), shared.keep_awake.subscribe());
+        mvid_app::keep_awake::spawn(store.remote_shown(), shared.keep_awake.subscribe());
     let res = eframe::run_native(
         "mvid",
         options,
@@ -265,6 +269,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "updater")]
 /// The production updater for this installation (removes leftovers of
 /// earlier updates). Debug builds: `MVID_UPDATE_API=<url>` replaces the GitHub
 /// API URL (and allows `http://127.0.0.1`) for tests against a local server.

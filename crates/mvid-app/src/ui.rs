@@ -346,6 +346,8 @@ const REPAINT_ONCE: std::time::Duration = std::time::Duration::from_nanos(1);
 /// The eframe application.
 pub struct MvidUi {
     shared: Arc<Shared>,
+    /// Converted frames of the tiles ([`Shared::frame_store`]).
+    frames: Arc<FrameStore>,
     cmd: mpsc::UnboundedSender<UiCommand>,
     textures: TileTextures,
     enlarged: Option<TileKey>,
@@ -391,10 +393,14 @@ impl MvidUi {
         cmd: mpsc::UnboundedSender<UiCommand>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
-        shared
-            .frames
-            .set_notifier(Arc::new(move || ctx.request_repaint_after(REPAINT_ONCE)));
-        watchdog::spawn(shared.frames.clone());
+        // The companion app always starts the controller with its frame
+        // store; a controller with another sink shows no video here.
+        let frames = shared.frame_store.clone().unwrap_or_else(|| {
+            tracing::warn!("controller renders elsewhere; the window shows no video");
+            Arc::new(FrameStore::new(1, 16))
+        });
+        frames.set_notifier(Arc::new(move || ctx.request_repaint_after(REPAINT_ONCE)));
+        watchdog::spawn(frames.clone());
         // Convert video on the GPU when rendering with wgpu: the frame store
         // then hands out YUV planes instead of converting to RGBA.
         // `MVID_CPU_VIDEO=1` keeps the CPU conversion (diagnostics, drivers
@@ -414,12 +420,13 @@ impl MvidUi {
         } else {
             cc.wgpu_render_state.as_ref().map(YuvRenderer::new)
         };
-        shared.frames.set_yuv_output(gpu.is_some());
+        frames.set_yuv_output(gpu.is_some());
         // Streams nobody looks at (window minimized or covered) are paused
         // at the SFU instead of being received and decoded for nothing.
-        shared.frames.set_pause_hidden(true);
+        frames.set_pause_hidden(true);
         Self {
             shared,
+            frames,
             cmd,
             textures: TileTextures {
                 map: HashMap::new(),
@@ -777,7 +784,7 @@ impl MvidUi {
 
     fn tiles(&mut self, ui: &mut egui::Ui, vm: &ViewModel, tiles: &[TileKey]) {
         if tiles.is_empty() {
-            self.shared.frames.set_visible_tiles(HashMap::new());
+            self.frames.set_visible_tiles(HashMap::new());
             ui.centered_and_justified(|ui| {
                 let r = ui.add(
                     egui::Label::new(
@@ -824,7 +831,7 @@ impl MvidUi {
         // is converted or copied back for it); others' streams go on.
         let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
         let paused = |t: &TileKey| !focused && t.owner == Owner::Local;
-        self.shared.frames.set_visible_tiles(
+        self.frames.set_visible_tiles(
             shown
                 .iter()
                 .filter(|t| !paused(t))
@@ -1364,8 +1371,12 @@ impl MvidUi {
         }
     }
 
-    /// "Updates" in the basic settings.
+    /// "Updates" in the basic settings (none in a build without the
+    /// updater).
     fn updates_ui(&mut self, ui: &mut egui::Ui, vm: &ViewModel) {
+        if !cfg!(feature = "updater") {
+            return;
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.heading("Updates");
@@ -2267,7 +2278,7 @@ impl MvidUi {
         // Nobody sees the video: stop converting frames altogether (the
         // streams keep running, so they show at once when it comes back).
         if !ctx.input(|i| window_visible(i.viewport())) {
-            self.shared.frames.set_visible_tiles(HashMap::new());
+            self.frames.set_visible_tiles(HashMap::new());
         }
     }
 
@@ -2279,7 +2290,7 @@ impl MvidUi {
         }
         watchdog::phase(watchdog::TEXTURES);
         let vm = self.shared.vm.lock().clone();
-        let tiles = self.textures.sync(&ctx, &self.shared.frames);
+        let tiles = self.textures.sync(&ctx, &self.frames);
         watchdog::phase(watchdog::PANELS);
 
         egui::Panel::top("top").show(ui, |ui| {
@@ -2959,6 +2970,7 @@ mod tests {
         let shared = Arc::new(Shared {
             vm: parking_lot::Mutex::new(ViewModel::default()),
             frames: frames.clone(),
+            frame_store: Some(frames.clone()),
             stats: parking_lot::Mutex::new(HashMap::new()),
             stats_idle: parking_lot::Mutex::new(HashMap::new()),
             quit: std::sync::atomic::AtomicBool::new(false),
@@ -2970,6 +2982,7 @@ mod tests {
         let (cmd, _rx) = mpsc::unbounded_channel();
         let ui = MvidUi {
             shared,
+            frames: frames.clone(),
             cmd,
             textures: TileTextures::default(),
             enlarged: None,
