@@ -380,8 +380,47 @@ impl SurfaceSink {
     }
 }
 
+/// An Objective-C autorelease pool for the current scope (macOS).
+///
+/// Frames arrive on libwebrtc threads, which have no autorelease pool.
+/// `get_cv_pixel_buffer` and `to_i420` on a native (VideoToolbox) buffer go
+/// through webrtc-sys code built without ARC that receives an autoreleased
+/// `RTCCVPixelBuffer` from libwebrtc. Without a pool to drain it, every
+/// decoded frame (and its IOSurface, charged to VTDecoderXPCService) stayed
+/// alive forever: gigabytes within seconds at 60 fps.
+#[cfg(target_os = "macos")]
+struct AutoreleasePool(*mut std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+impl AutoreleasePool {
+    fn new() -> Self {
+        // SAFETY: plain runtime call; popped on the same thread in Drop.
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        // SAFETY: the token came from objc_autoreleasePoolPush on this
+        // thread (the type is !Send) and pools are popped in LIFO order.
+        unsafe { objc_autoreleasePoolPop(self.0) };
+    }
+}
+
 impl FrameSink for SurfaceSink {
     fn on_frame(&self, tile: TileKey, buffer: &dyn VideoBuffer) {
+        // Drained when this frame is handed over (the host retains what it
+        // keeps), so nothing per frame outlives the call.
+        #[cfg(target_os = "macos")]
+        let _pool = AutoreleasePool::new();
         let Some((surface, no_pb)) = self.surface_for(tile) else {
             return;
         };
