@@ -165,6 +165,23 @@ fn next_scale(scale: f32, bpp: f64, share: f64, codec: GpuCodec, since_change: D
     }
 }
 
+/// The size GPU encoding sends a `w`x`h` frame at. H.264 crops in the
+/// bitstream, so any even size works. AV1 has no such crop: a hardware
+/// encoder that rounds the frame up (AMD aligns to 64x16) sends columns the
+/// video processor never wrote, which receivers show as a green edge. So AV1
+/// sizes are block-aligned: width rounded down to 64, height following the
+/// shape, rounded down to 16 (at least one block each, so a source under
+/// 64x16 is stretched up).
+fn gpu_aligned_size(w: u32, h: u32, codec: GpuCodec) -> (u32, u32) {
+    if codec == GpuCodec::H264 {
+        return ((w & !1).max(2), (h & !1).max(2));
+    }
+    let aw = (w / 64 * 64).max(64);
+    let shaped = (u64::from(aw) * u64::from(h.max(1)) / u64::from(w.max(1))) as u32;
+    let ah = (shaped.min(h) / 16 * 16).max(16);
+    (aw, ah)
+}
+
 /// Settings of [`FrameOut`]'s GPU encoding.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuEncode {
@@ -270,7 +287,9 @@ impl FrameOut {
 
     // ---- For capture paths that encode themselves (GPU pipeline). ----
 
-    /// The size a `w`x`h` capture is sent at (height cap, even sizes).
+    /// The size a `w`x`h` capture is sent at: height cap, then GPU
+    /// encoding's adaptation and alignment ([`gpu_aligned_size`]; for AV1
+    /// that can floor 360 lines to 352), else even sizes.
     pub fn target_size(&self, w: u32, h: u32) -> (u32, u32) {
         let (nw, nh) = match &self.limits {
             Some(l) => crate::settings::capped_size(w, h, l.max_height()),
@@ -286,7 +305,10 @@ impl FrameOut {
         } else {
             (nw, nh)
         };
-        ((nw & !1).max(2), (nh & !1).max(2))
+        match self.gpu {
+            Some(g) => gpu_aligned_size(nw, nh, g.codec),
+            None => ((nw & !1).max(2), (nh & !1).max(2)),
+        }
     }
 
     /// Starting bitrate of GPU encoding (bits/s).
@@ -804,6 +826,31 @@ pub fn sleep_until(deadline: Instant, stop: &AtomicBool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_sizes_are_block_aligned() {
+        let sizes = [
+            (1920, 1080),
+            (1440, 810),
+            (1080, 608),
+            (1598, 668),
+            (2560, 1440),
+            (3440, 1440),
+            (1366, 768),
+            (1000, 1600),
+        ];
+        for (w, h) in sizes {
+            let (aw, ah) = gpu_aligned_size(w, h, GpuCodec::Av1);
+            assert!(aw % 64 == 0 && ah % 16 == 0, "{w}x{h} -> {aw}x{ah}");
+            assert!(aw <= w && ah <= h, "{w}x{h} -> {aw}x{ah}");
+            let shape = (f64::from(aw) / f64::from(ah)) / (f64::from(w) / f64::from(h));
+            assert!((shape - 1.0).abs() < 0.05, "{w}x{h} -> {aw}x{ah}");
+            assert_eq!(gpu_aligned_size(w, h, GpuCodec::H264), (w & !1, h & !1));
+        }
+        assert_eq!(gpu_aligned_size(1920, 1080, GpuCodec::Av1), (1920, 1072));
+        assert_eq!(gpu_aligned_size(2, 2, GpuCodec::Av1), (64, 16));
+        assert_eq!(gpu_aligned_size(1367, 769, GpuCodec::H264), (1366, 768));
+    }
+
     use super::*;
 
     #[test]
