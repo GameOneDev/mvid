@@ -23,20 +23,29 @@
 //!   to find the plugin's IPC endpoint and token.
 //! * [`update`] + [`https`] — answers to Mumble's plugin updater
 //!   (`mumble_hasUpdate`): one bounded GET of the latest GitHub release.
+//! * [`swimble`] + [`ffi_swimble`] — the optional Swimble Extension ABI
+//!   exports (`swimble_plugin_*`). Stock Mumble never calls them; inside
+//!   Swimble, [`engine_loader`] loads the in-process video engine
+//!   (`swimble/libmvid_engine.dylib`, C ABI in `mvid-engine-abi`) and
+//!   [`exports`] points it at the worker's IPC endpoint instead of the
+//!   companion app.
 
 pub mod api;
 pub mod callbacks;
 pub mod config;
 pub mod core;
 pub mod discovery;
+pub mod engine_loader;
 pub mod exports;
 pub mod ffi;
 pub mod ffi_api;
+pub mod ffi_swimble;
 pub mod https;
 pub mod ipc;
 pub mod launcher;
 pub mod logging;
 pub mod mock;
+pub mod swimble;
 pub mod update;
 pub mod util;
 pub mod worker;

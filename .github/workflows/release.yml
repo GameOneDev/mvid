@@ -160,6 +160,28 @@ jobs:
         env:
           MVID_SIGN_IDENTITY: ""
         run: bash scripts/build-plugin.sh
+      # Exports only mumble_*/swimble_plugin_*, no libwebrtc, size budget,
+      # no static initialisers (macOS).
+      - name: plugin binary gates
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/check-plugin-binary.sh
+      # Swimble engine (macOS universal, links libwebrtc): shipped inside the
+      # same .mumble_plugin as swimble/libmvid_engine.dylib, which stock
+      # Mumble never extracts. The libwebrtc zips are cached like the app's.
+      - name: Restore prebuilt libwebrtc (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-macOS-universal-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-macOS-universal-
+      - name: build Swimble engine (macOS, arm64 + x86_64)
+        if: runner.os == 'macOS'
+        env:
+          MVID_SIGN_IDENTITY: ""
+        run: bash scripts/build-engine.sh
       - name: Import signing certificate (macOS, optional)
         if: runner.os == 'macOS' && env.HAS_MACOS_CERT == 'true'
         env:
@@ -181,9 +203,12 @@ jobs:
         env:
           MVID_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          codesign --force --timestamp --options runtime \
-            --sign "$MVID_SIGN_IDENTITY" dist/plugin/macos-universal/libmvid_plugin.dylib
-          codesign --verify --strict --verbose=2 dist/plugin/macos-universal/libmvid_plugin.dylib
+          # The engine is signed before package-plugin.sh hashes it.
+          for lib in libmvid_plugin.dylib libmvid_engine.dylib; do
+            codesign --force --timestamp --options runtime \
+              --sign "$MVID_SIGN_IDENTITY" "dist/plugin/macos-universal/$lib"
+            codesign --verify --strict --verbose=2 "dist/plugin/macos-universal/$lib"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plugin-${{ matrix.name }}
@@ -209,11 +234,16 @@ jobs:
       - name: check all platforms are present
         run: |
           for f in macos-universal/libmvid_plugin.dylib linux-x64/libmvid_plugin.so \
-                   linux-arm64/libmvid_plugin.so windows-x64/mvid_plugin.dll; do
+                   linux-arm64/libmvid_plugin.so windows-x64/mvid_plugin.dll \
+                   macos-universal/libmvid_engine.dylib macos-universal/LICENSE-libwebrtc.md; do
             test -s "dist/plugin/$f" || { echo "::error::missing dist/plugin/$f"; exit 1; }
           done
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils zip
+      # MVID_PACKAGE_ENGINE=1: the release bundle must carry the Swimble engine.
       - run: bash scripts/package-plugin.sh
+        env:
+          MVID_PACKAGE_ENGINE: "1"
+      - run: bash scripts/check-plugin-bundle.sh --engine "dist/mvid-${{ needs.version.outputs.version }}.mumble_plugin"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-plugin

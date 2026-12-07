@@ -1,0 +1,42 @@
+[package]
+name = "mvid-engine-swimble"
+description = "mvid's video engine for Swimble: mvid-app's controller in-process, with Swimble's native UI, prompts, settings and video surfaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lib]
+name = "mvid_engine"
+# cdylib: swimble/libmvid_engine.dylib, loaded by mvid-plugin inside Swimble
+# only (never by stock Mumble). rlib: lets the tests drive the exports with a
+# fake Swimble host.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The controller without the companion app's window, single-instance socket,
+# "start with Mumble" and self-update (gui/updater off). Camera capture stays
+# (nokhwa, in-process inside Swimble).
+mvid-app = { path = "../mvid-app", default-features = false, features = ["camera"] }
+mvid-engine-abi = { path = "../mvid-engine-abi" }
+mvid-proto = { path = "../mvid-proto" }
+# Same pinned (and workspace-patched) livekit as mvid-app: decoded frame
+# buffers and the audio-device check. No new libwebrtc: there is only one.
+livekit = { version = "=0.12.1", features = ["rustls-tls-webpki-roots"] }
+parking_lot = "0.12.5"
+serde = "1.0.229"
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+interprocess = { version = "2.4.10", features = ["tokio"] }
