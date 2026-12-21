@@ -10,11 +10,15 @@ crates/
   mvid-mumble/             async Mumble TCP protocol: codec, protobuf, TLS, certs
   mvid-plugin/             Mumble plugin (cdylib) - plugin API 1.2.0 via bindgen
   mvid-app/                companion app (egui + livekit/libwebrtc)
+  mvid-engine-abi/         C ABI between the plugin and the Swimble engine
+  mvid-engine-swimble/     Swimble engine (cdylib): mvid-app's media stack
+                           inside Swimble, swimble/libmvid_engine.dylib
   mvid-bridge/             Mumble bot + LiveKit token service + webhooks
   mvid-devserver/          minimal Mumble server for local tests
   mvid-e2e/                end-to-end tests: plugin worker + devserver + bridge + app
 vendor/mumble/             MumblePlugin.h, Mumble.proto, MumbleProtocol.h
                            (pinned from Mumble 1.5.857)
+vendor/swimble/            swimble_plugin.h (Swimble Extension ABI v1, pinned)
 packaging/                 plugin manifest template, macOS/Windows/Linux packaging
 scripts/                   build, package, bundle, install helpers (bash)
 deploy/                    docker compose for livekit + bridge + caddy
@@ -28,7 +32,10 @@ The dependency direction is strict:
 - The binaries and the plugin depend on those two.
 - Only `mvid-app` depends on `livekit` / `webrtc-sys`. That keeps the plugin,
   bridge and dev server cheap to build. (`mvid-e2e` pulls in `mvid-app` as a
-  dev-dependency, so its tests link libwebrtc too.)
+  dev-dependency, so its tests link libwebrtc too, and `mvid-engine-swimble`
+  links it as the Swimble engine.)
+- `mvid-plugin` depends on `mvid-engine-abi` (no dependencies), never on the
+  engine: it `dlopen`s the engine at run time in Swimble only.
 
 ## Toolchain
 
@@ -55,17 +62,21 @@ The dependency direction is strict:
 cargo test   -p mvid-proto              # framing, chunking, pacer, transport, IPC, URLs
 cargo test   -p mvid-proto --features crypto   # + sealed boxes
 cargo test   -p mvid-mumble             # codec, certs, client/server handshake
-cargo test   -p mvid-plugin             # plugin logic against a mock Mumble API
+cargo test   -p mvid-plugin             # plugin logic against a mock Mumble API,
+                                        # Swimble handshake with a fake host + fake engine
+cargo test   -p mvid-engine-abi         # engine C ABI layout
 cargo test   -p mvid-bridge             # token claims, seal/open, webhook kick logic
 cargo test   -p mvid-devserver
 cargo build  -p mvid-app                # slow the first time (libwebrtc download)
 cargo test   -p mvid-app
+cargo test   -p mvid-app --no-default-features   # without gui/updater (engine build)
+cargo test   -p mvid-engine-swimble     # engine against a fake Swimble host; links libwebrtc
 cargo test   -p mvid-e2e                # end-to-end (see below); links libwebrtc
 cargo test   --workspace                # everything, and builds the mvid-app binary
 
 cargo fmt --all -- --check
-cargo clippy -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-bridge -p mvid-devserver \
-    --all-targets -- -D warnings
+cargo clippy -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-engine-abi -p mvid-bridge \
+    -p mvid-devserver --all-targets -- -D warnings
 
 scripts/check-deploy-config.sh          # deploy/ templates vs. mvid-bridge's real schema
 ```
@@ -135,6 +146,61 @@ mvid-app` stays usable for testing video.
 An ad-hoc signed app gets new TCC identities on every rebuild, so macOS asks
 for camera and screen permission again. Reset the prompts with
 `tccutil reset Camera io.github.gameonedev.mvid` and `tccutil reset ScreenCapture io.github.gameonedev.mvid`.
+
+## The Swimble engine
+
+In [Swimble](ARCHITECTURE.md#swimble-mode) the plugin loads
+`swimble/libmvid_engine.dylib` from its bundle and runs the video stack in
+Swimble's process. Build and package it on macOS:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+scripts/build-plugin.sh          # -> dist/plugin/macos-universal/libmvid_plugin.dylib
+scripts/build-engine.sh          # -> dist/plugin/macos-universal/libmvid_engine.dylib
+scripts/package-plugin.sh        # -> dist/mvid-<version>.mumble_plugin (with swimble/)
+scripts/check-plugin-binary.sh   # plugin exports / no webrtc / size / no initialisers
+scripts/check-plugin-bundle.sh --engine dist/mvid-<version>.mumble_plugin
+```
+
+- `build-engine.sh` builds `cargo build -p mvid-engine-swimble --release`
+  for both Apple targets, **on its own**: in a `--workspace` build, Cargo's
+  feature unification would switch on mvid-app's `gui` and `updater` and
+  link egui, wgpu and reqwest into the engine (the script fails if it finds
+  them). It then `lipo`s the slices, runs `strip -x`, signs the result
+  (`MVID_SIGN_IDENTITY`, else ad hoc; sign before packaging, because the
+  bundle carries the engine's SHA-256) and copies the linked libwebrtc's
+  `LICENSE.md` next to it. `MACOSX_DEPLOYMENT_TARGET` defaults to 12.3, as
+  for the app.
+- libwebrtc is needed once per target. The script uses an already extracted
+  copy (`scripts/fetch-libwebrtc.sh`'s cache, or an earlier build's download
+  in the target dir) and otherwise runs `scripts/fetch-libwebrtc.sh --target
+  <triple>`, which keeps the zips in `~/.cache/mvid/libwebrtc`. With
+  `--host-only` it builds only this Mac's architecture (then
+  `LK_CUSTOM_WEBRTC` may name the one libwebrtc to use).
+- On Linux, `scripts/build-engine.sh` builds
+  `dist/engine/linux-<arch>/libmvid_engine.so` for tests and size
+  measurements only; Swimble is a Mac app and `package-plugin.sh` never
+  packages it.
+- `package-plugin.sh` adds the engine when
+  `dist/plugin/macos-universal/libmvid_engine.dylib` exists and fills its
+  SHA-256 into the `<swimble>` block of `packaging/plugin/manifest.xml.in`.
+  `MVID_PACKAGE_ENGINE=0` makes a lite bundle (exactly the plain Mumble
+  bundle, no `<swimble>` block); `MVID_PACKAGE_ENGINE=1` fails when the
+  engine is missing (the release workflow sets it).
+- Try it in Swimble: install the bundle (Plugins ▸ Install Plugin…) and enable
+  mvid. Swimble's plugin log (standard error of the Swimble process) shows
+  the attach before `mumble_init` and the engine start; `mvid-plugin.log` in
+  `$TMPDIR` shows the mode. To test the fallback, start Swimble with
+  `MVID_ENGINE=0` in its environment (or point `MVID_ENGINE` at another
+  build of the engine); the plugin then shows its "using the mvid companion
+  app" page and behaves as in Mumble. Without a Mac, `cargo test -p
+  mvid-plugin` (fake host, fake engine in C) and `cargo test -p
+  mvid-engine-swimble` (fake host and fake plugin worker) cover the
+  handshake, the fallback and the engine's UI and media paths.
+- Sizes and the reasoning for shipping the engine inside the bundle (rather
+  than as an on-demand `href` download) are in
+  [ARCHITECTURE.md](ARCHITECTURE.md#swimble-mode-sizes-and-on-demand-download).
+  Update the numbers there when the engine grows noticeably.
 
 ## Local end-to-end setup
 
@@ -208,6 +274,8 @@ Read from Mumble's environment when the plugin loads:
 | `MVID_LOG=<level>` | Level for `mvid-plugin.log`: `error` … `trace`, default `info` |
 | `MVID_LOG_FILE=<path>` | Log file path. Default on Linux: `$XDG_STATE_HOME/mvid/mvid-plugin.log`, or `~/.local/state/mvid/mvid-plugin.log` (never the shared `/tmp`); on macOS and Windows: `<temp dir>/mvid-plugin.log` (`$TMPDIR` / `%TEMP%`, per user there) |
 | `MVID_INSTALL_URL=<url>` | Where the "app not installed" chat-log hint points (default: the value set at build time, else none) |
+| `MVID_ENGINE=<path>` / `=0` | Swimble only: load the engine from `<path>` instead of the bundle's `swimble/libmvid_engine.dylib`, or (`0`/`off`) do not load it and use the companion app (see [The Swimble engine](#the-swimble-engine)) |
+| `MVID_ENGINE_CONNECT_GRACE_MS=<ms>` | Swimble only: how long a started engine may go without an authenticated IPC connection before the plugin stops it and falls back to the companion app (default 10000; tests) |
 
 The app reads `MVID_DISCOVERY_DIR` (look for discovery files there instead of
 the per-user default; for tests and debugging) and `RUST_LOG`.
@@ -381,7 +449,7 @@ What automated tests cannot cover:
 
 | Artifact | Command |
 |---|---|
-| `.mumble_plugin` | `scripts/build-plugin.sh` on each OS, collect into `dist/plugin/<os>-<arch>/`, then `scripts/package-plugin.sh` |
+| `.mumble_plugin` | `scripts/build-plugin.sh` on each OS (plus `scripts/build-engine.sh` on macOS for Swimble), collect into `dist/plugin/<os>-<arch>/`, then `scripts/package-plugin.sh` (`MVID_PACKAGE_ENGINE=0` for a lite bundle without the Swimble engine) |
 | macOS app | `scripts/bundle-macos-app.sh --build`. Set `MVID_SIGN_IDENTITY` and `MVID_NOTARY_*` for signed, notarized builds. |
 | Windows installer | `scripts/stage-notices.sh --app dist/notices`, then `packaging/windows/mvid-app.iss` (Inno Setup) |
 | Linux | `packaging/linux/README.md` (AppImage / deb); releases ship a tarball |
@@ -394,11 +462,17 @@ empty string for no link).
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, shellcheck and config syntax
 checks, clippy and tests of the core crates on macOS, Linux and Windows, the
-whole workspace (app and end-to-end tests) on all three, and cargo-deny.
+plugin binary gates (`scripts/check-plugin-binary.sh`: exports only
+`mumble_*`/`swimble_plugin_*`, no libwebrtc linked or inside, size budget,
+no static initialisers on macOS) on macOS and Linux, the lite and engine
+bundle checks on Linux (with a stand-in engine), the whole workspace (app and
+end-to-end tests) on all three, a release build of the Swimble engine
+packaged into a test bundle on macOS, and cargo-deny.
 `.github/workflows/release.yml` runs on `v*` tags, or manually from the
 Actions tab (check "create release" to have it create the `v<v>` tag on the
 built commit and the draft once every build succeeds): it builds the plugin for
-every platform and packages one `.mumble_plugin`, the macOS app (signed and
+every platform and the Swimble engine (macOS universal) and packages one
+`.mumble_plugin` with the engine in `swimble/`, the macOS app (signed and
 notarized when the secrets exist), the Windows installer and zip, a Linux app
 tarball, Linux bridge binaries (x86_64, aarch64), the cargo-about crate
 license report, optionally the bridge container image for ghcr.io (release

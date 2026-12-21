@@ -1,6 +1,12 @@
 //! The controller: owns the IPC client, P2P manager, SFU session, local
 //! sources and the bridge trust state, and publishes a [`ViewModel`] for the
 //! UI. Runs as one tokio task; the UI talks to it with [`UiCommand`]s.
+//!
+//! The companion app starts it with [`spawn`]; a host that embeds it (no
+//! egui window) uses [`spawn_with`] and [`HostOptions`]: its own
+//! [`FrameSink`] for decoded video, a [`ViewObserver`] that gets every new
+//! [`ViewModel`], its own settings and secrets stores, and the
+//! [`CoreHandle::cmd`] sender for [`UiCommand`]s.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -20,6 +26,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "gui")]
 use crate::autostart;
 use crate::config::{Config, TurnConfig, normalize_log_level};
 use crate::discovery;
@@ -39,6 +46,7 @@ use crate::settings::{
 };
 use crate::sfu::{PublishParams, SfuCommand, SfuEvent, SfuParams, SfuSession, StreamKey};
 use crate::stats::{Counters, StatsReport, Via, VideoStats};
+use crate::store::{ConfigStore, FileConfigStore, TokenStore};
 use crate::trust::{BridgeTracker, BridgeUpdate, Mode, TofuPrompt};
 use crate::update::{PostExit, UpdateEvent, UpdateOptions, UpdateView, Updater};
 
@@ -334,7 +342,12 @@ impl ViewModel {
 /// State shared with the UI.
 pub struct Shared {
     pub vm: Mutex<ViewModel>,
-    pub frames: Arc<FrameStore>,
+    /// Where decoded video (and our own previews) go:
+    /// [`HostOptions::frame_sink`], or [`Shared::frame_store`] by default.
+    pub frames: Arc<dyn FrameSink>,
+    /// The default sink, when no other was given: converted frames for the
+    /// companion app's window (and tests). `None` with a host's own sink.
+    pub frame_store: Option<Arc<FrameStore>>,
     /// Video statistics per tile (only while an overlay asks for them).
     pub stats: Mutex<HashMap<TileKey, Vec<VideoStats>>>,
     /// Overlay tiles that have no connection to take stats from, and why
@@ -382,6 +395,46 @@ pub struct CoreOptions {
     /// Update checks against GitHub; `None` turns them off for this run
     /// (headless runs, tests): then nothing contacts GitHub.
     pub updates: Option<UpdateOptions>,
+}
+
+/// Called with every new [`ViewModel`] the controller publishes (only when
+/// something in it changed), on the controller's task: keep it quick and
+/// never block on the controller from it (no [`UiCommand`] round trips).
+pub type ViewObserver = Arc<dyn Fn(&ViewModel) + Send + Sync>;
+
+/// What a host embedding the controller replaces ([`spawn_with`]). The
+/// default is the companion app: frames into a [`FrameStore`], settings in
+/// `CoreOptions::config_path`, secrets in the same file, "start with Mumble"
+/// managed (with the `gui` feature).
+pub struct HostOptions {
+    /// Where decoded video and local previews go instead of a
+    /// [`FrameStore`] ([`Shared::frame_store`] is then `None`).
+    pub frame_sink: Option<Arc<dyn FrameSink>>,
+    /// Gets every new [`ViewModel`] (see [`ViewObserver`]).
+    pub on_view: Option<ViewObserver>,
+    /// Where settings are saved, instead of the file at
+    /// `CoreOptions::config_path`. Neither: settings are not saved (and
+    /// the settings window says so).
+    pub config_store: Option<Arc<dyn ConfigStore>>,
+    /// Where secrets (the TURN password) are saved instead of with the
+    /// settings (see [`crate::store`]).
+    pub token_store: Option<Arc<dyn TokenStore>>,
+    /// Manage the "start with Mumble" marker (`gui` builds with a config
+    /// file). A host that starts mvid itself turns this off; then
+    /// [`ViewModel::autostart`] is `None`.
+    pub autostart: bool,
+}
+
+impl Default for HostOptions {
+    fn default() -> Self {
+        Self {
+            frame_sink: None,
+            on_view: None,
+            config_store: None,
+            token_store: None,
+            autostart: true,
+        }
+    }
 }
 
 /// Handle to the running controller.
@@ -440,6 +493,18 @@ fn camera_request(params: &StreamParams) -> (u32, u32) {
     (h, params.max_fps.max(30))
 }
 
+/// Whether the "start with Mumble" marker at `path` says yes (always no
+/// without the `gui` feature, which has no marker).
+fn autostart_enabled(path: &std::path::Path) -> bool {
+    #[cfg(feature = "gui")]
+    return autostart::is_enabled(path);
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Shown in the settings window when there is no usable config file.
 const NO_CONFIG_FILE: &str = "Settings are not saved: the settings file could not be used (see \
      the log for why). Changes last until mvid closes, and \"Start mvid automatically\" is \
@@ -458,11 +523,24 @@ fn stats_idle_reason(tile: TileKey, live: bool) -> Option<&'static str> {
 
 /// Spawn the controller on the current tokio runtime.
 pub fn spawn(opts: CoreOptions) -> CoreHandle {
+    spawn_with(opts, HostOptions::default())
+}
+
+/// Spawn the controller on the current tokio runtime, with what `host`
+/// replaces (see [`HostOptions`]). Send [`UiCommand::Quit`] on
+/// [`CoreHandle::cmd`] and await [`CoreHandle::task`] to stop it.
+pub fn spawn_with(opts: CoreOptions, host: HostOptions) -> CoreHandle {
     // One libwebrtc runtime for the whole run, whose audio engine never
     // shuts down between connections (see rtc::keep_media_engine).
     crate::rtc::keep_media_engine();
-    // Show every frame up to the highest rate a stream can be sent at.
-    let frames = Arc::new(FrameStore::new(crate::settings::MAX_FPS, 1920));
+    let (frames, frame_store): (Arc<dyn FrameSink>, _) = match host.frame_sink.clone() {
+        Some(sink) => (sink, None),
+        None => {
+            // Show every frame up to the highest rate a stream can be sent at.
+            let store = Arc::new(FrameStore::new(crate::settings::MAX_FPS, 1920));
+            (store.clone(), Some(store))
+        }
+    };
     let shared = Arc::new(Shared {
         vm: Mutex::new(ViewModel {
             mode: "P2P",
@@ -470,6 +548,7 @@ pub fn spawn(opts: CoreOptions) -> CoreHandle {
             ..Default::default()
         }),
         frames,
+        frame_store,
         stats: Mutex::new(HashMap::new()),
         stats_idle: Mutex::new(HashMap::new()),
         quit: AtomicBool::new(false),
@@ -479,7 +558,7 @@ pub fn spawn(opts: CoreOptions) -> CoreHandle {
         post_exit: Mutex::new(None),
     });
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let core = Core::new(opts, shared.clone());
+    let core = Core::new(opts, host, shared.clone());
     let task = tokio::spawn(core.run(cmd_rx));
     CoreHandle {
         cmd: cmd_tx,
@@ -634,7 +713,12 @@ struct Local {
 
 struct Core {
     cfg: Config,
-    cfg_path: Option<PathBuf>,
+    /// Where settings are saved (`None`: not saved).
+    cfg_store: Option<Arc<dyn ConfigStore>>,
+    /// Where secrets are saved (`None`: with the settings).
+    token_store: Option<Arc<dyn TokenStore>>,
+    /// Told about every new view model.
+    on_view: Option<ViewObserver>,
     shared: Arc<Shared>,
     vm: ViewModel,
 
@@ -765,7 +849,7 @@ struct Core {
 }
 
 impl Core {
-    fn new(opts: CoreOptions, shared: Arc<Shared>) -> Self {
+    fn new(opts: CoreOptions, host: HostOptions, shared: Arc<Shared>) -> Self {
         let (ipc_tx, ipc_rx) = mpsc::unbounded_channel();
         let (be_tx, be_rx) = mpsc::unbounded_channel();
         let (err_tx, err_rx) = mpsc::unbounded_channel();
@@ -803,10 +887,19 @@ impl Core {
         );
         // No config file (tests, unusable file): nothing is saved, the
         // autostart marker included.
+        #[cfg(feature = "gui")]
         let autostart_path = opts
             .config_path
             .as_ref()
+            .filter(|_| host.autostart)
             .and_then(|_| autostart::default_path());
+        #[cfg(not(feature = "gui"))]
+        let autostart_path: Option<PathBuf> = None;
+        let cfg_store: Option<Arc<dyn ConfigStore>> = host.config_store.or_else(|| {
+            opts.config_path
+                .clone()
+                .map(|p| Arc::new(FileConfigStore::new(p)) as Arc<dyn ConfigStore>)
+        });
         let p2p = P2pManager::new(
             backend,
             P2pConfig {
@@ -828,9 +921,9 @@ impl Core {
         let mut vm = shared.vm.lock().clone();
         vm.config = opts.config.clone();
         vm.encodable = encodable.clone();
-        vm.autostart = autostart_path.as_deref().map(autostart::is_enabled);
+        vm.autostart = autostart_path.as_deref().map(autostart_enabled);
         vm.log_env_override = crate::logging::env_overrides();
-        if opts.config_path.is_none() {
+        if cfg_store.is_none() {
             vm.settings_unsaved = Some(NO_CONFIG_FILE.into());
         }
         Self {
@@ -841,7 +934,9 @@ impl Core {
                 .into_iter()
                 .collect(),
             cfg: opts.config,
-            cfg_path: opts.config_path,
+            cfg_store,
+            token_store: host.token_store,
+            on_view: host.on_view,
             shared,
             vm,
             launch: opts.launch,
@@ -1124,6 +1219,9 @@ impl Core {
             }
             *vm = self.vm.clone();
         }
+        if let Some(f) = &self.on_view {
+            f(&self.vm);
+        }
         self.shared.frames.wake();
     }
 
@@ -1301,10 +1399,10 @@ impl Core {
     }
 
     fn save_config(&mut self) {
-        let Some(p) = &self.cfg_path else {
+        let Some(store) = &self.cfg_store else {
             return;
         };
-        match self.cfg.save(p) {
+        match crate::store::save_config(&self.cfg, store.as_ref(), self.token_store.as_deref()) {
             Ok(()) => self.vm.settings_unsaved = None,
             Err(e) => {
                 tracing::warn!(error = %e, "saving config failed");
@@ -1681,11 +1779,14 @@ impl Core {
             self.message("Cannot save \"start with Mumble\": no settings folder");
             return;
         };
+        #[cfg(feature = "gui")]
         if let Err(e) = autostart::set(&path, on, autostart::app_location().as_deref()) {
             tracing::warn!(error = %e, path = %path.display(), "autostart marker");
             self.message(format!("Could not save \"start with Mumble\": {e}"));
         }
-        self.vm.autostart = Some(autostart::is_enabled(&path));
+        #[cfg(not(feature = "gui"))]
+        let _ = on;
+        self.vm.autostart = Some(autostart_enabled(&path));
     }
 
     fn set_network(&mut self, ice_servers: Vec<String>, turn: Option<TurnConfig>) {
@@ -3568,12 +3669,14 @@ mod tests {
     /// to it directly, and what it would send is read from the P2P
     /// manager's outputs ([`pump`]).
     fn test_core(trust_bridge: bool, headless: bool) -> Core {
+        let store = Arc::new(FrameStore::new(4, 64));
         let shared = Arc::new(Shared {
             vm: Mutex::new(ViewModel {
                 mode: "P2P",
                 ..Default::default()
             }),
-            frames: Arc::new(FrameStore::new(4, 64)),
+            frames: store.clone(),
+            frame_store: Some(store),
             stats: Mutex::new(HashMap::new()),
             stats_idle: Mutex::new(HashMap::new()),
             quit: AtomicBool::new(false),
@@ -3605,6 +3708,7 @@ mod tests {
                 headless,
                 updates: None,
             },
+            HostOptions::default(),
             shared,
         )
     }
@@ -3798,6 +3902,7 @@ mod tests {
     /// An update that finishes installing while something is shared or
     /// watched (started after the click on Update) does not restart mvid
     /// until a new click; when idle it restarts at once.
+    #[cfg(feature = "updater")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn installed_update_waits_for_streams() {
         let relaunch = || PostExit::Relaunch {
@@ -3837,6 +3942,7 @@ mod tests {
 
     /// Quitting normally with an installed Windows update that was not
     /// restarted for still runs the installer, without starting mvid again.
+    #[cfg(feature = "updater")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unrestarted_update_finishes_quietly_at_exit() {
         let mut c = test_core(true, true);
@@ -4410,6 +4516,7 @@ mod tests {
         assert!(prompt(&c).is_some(), "asked again");
     }
 
+    #[cfg(feature = "gui")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn autostart_marker_from_settings() {
         let dir = tempfile::tempdir().unwrap();

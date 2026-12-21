@@ -33,6 +33,12 @@ mvid has two parts on each user's computer, plus an optional server part:
    out access tokens for a [LiveKit](https://livekit.io/) SFU, scoped to the
    user's current Mumble channel.
 
+**In [Swimble](https://github.com/GameOneDev/Swimble)** (a native macOS Mumble
+client), the same plugin bundle runs mvid's video engine inside Swimble
+instead: no companion app, with Swimble's own settings page, buttons, prompts
+and video windows. Swimble and Mumble users watch each other as usual. See
+[docs/USER.md](docs/USER.md#mvid-in-swimble-macos).
+
 ```
 Mumble ─▶ mvid-plugin ⇄ (local IPC) ⇄ mvid-app ══ WebRTC ══▶ peers                (P2P)
                                           ╚═════ WebRTC ══▶ LiveKit ◀─ mvid-bridge (SFU)
@@ -178,7 +184,7 @@ the packages listed in [packaging/linux/README.md](packaging/linux/README.md).
 git clone https://github.com/GameOneDev/mvid.git && cd mvid
 
 # Plugin, bridge and libraries (no libwebrtc, fast)
-cargo test -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-bridge -p mvid-devserver
+cargo test -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-engine-abi -p mvid-bridge -p mvid-devserver
 
 # Plugin bundle for this platform -> dist/mvid-<version>.mumble_plugin
 scripts/build-plugin.sh && scripts/package-plugin.sh
@@ -190,7 +196,9 @@ cargo build --release -p mvid-app
 cargo test --workspace
 ```
 
-macOS app bundle: `scripts/bundle-macos-app.sh --build`. Windows installer:
+macOS app bundle: `scripts/bundle-macos-app.sh --build`. Swimble engine
+(macOS, packaged into the plugin bundle): `scripts/build-engine.sh` before
+`scripts/package-plugin.sh`. Windows installer:
 [packaging/windows/README.md](packaging/windows/README.md). Development setup,
 local multi-client testing with the bundled dev server, and packaging details
 are in [docs/DEVELOPING.md](docs/DEVELOPING.md). Contributions are welcome, see

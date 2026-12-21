@@ -2,9 +2,11 @@
 <!--
   Template for the manifest.xml inside mvid.mumble_plugin.
   Filled in by scripts/package-plugin.sh:
-    @VERSION@  -> workspace version (X.Y.Z) from the root Cargo.toml
-    @ASSETS@   -> one <plugin os="..." arch="...">path</plugin> line per
-                  platform library that is present in dist/plugin/
+    @VERSION@        -> workspace version (X.Y.Z) from the root Cargo.toml
+    @ASSETS@         -> one <plugin os="..." arch="...">path</plugin> line per
+                        platform library that is present in dist/plugin/
+    @ENGINE_SHA256@  -> SHA-256 (lower-case hex) of the packaged
+                        swimble/libmvid_engine.dylib
 
   Format: Mumble plugin bundle manifest v1.0.0 (Mumble >= 1.4), see
   mumble-voip/mumble docs/dev/plugins/Bundling.md and
@@ -18,6 +20,23 @@
   Paths are relative to this file, use forward slashes, are case-sensitive and
   must not start with "./". Library file names carry no version number so
   that updates replace the previous file.
+
+  The <swimble abi="1"> block is read only by Swimble (Swimble's PLUGINS.md,
+  "The manifest <swimble> block"; parser: rust-core/src/plugin_host/bundle.rs).
+  Mumble ignores unknown root elements and extracts only the <assets> library,
+  so the engine never reaches stock Mumble.
+    <component>   the in-process video engine (libwebrtc), macOS universal.
+                  Swimble verifies its SHA-256 at install and extracts it to
+                  <bundle_dir>/swimble/, where mvid-plugin's engine loader
+                  looks for it. Only shipped for macOS: Swimble is a Mac app.
+    <permission>  capability names shown on Swimble's trust sheet before the
+                  first enable. Keep them equal to REQUESTED_CAPS in
+                  crates/mvid-plugin/src/swimble.rs (a test checks this).
+    <service>     the services the engine uses (informational in Swimble).
+  package-plugin.sh drops the whole block (the lines from <swimble to
+  </swimble>) when no engine is packaged (MVID_PACKAGE_ENGINE=0, or no engine
+  built): that "lite" bundle has exactly the manifest of a plain Mumble
+  plugin, and in Swimble mvid then runs with the companion app.
 -->
 <bundle version="1.0.0">
   <assets>
@@ -25,4 +44,26 @@
   </assets>
   <name>mvid</name>
   <version>@VERSION@</version>
+  <swimble abi="1">
+    <component id="engine" os="macos" arch="universal" sha256="@ENGINE_SHA256@">swimble/libmvid_engine.dylib</component>
+    <permission>ui</permission>
+    <permission>storage</permission>
+    <permission>secrets</permission>
+    <permission>video</permission>
+    <permission>notify</permission>
+    <permission>prompts</permission>
+    <permission>capture_screen</permission>
+    <permission>capture_camera</permission>
+    <permission>capture_audio</permission>
+    <service min="1">swimble.core</service>
+    <service min="1">swimble.connections</service>
+    <service min="1">swimble.ui</service>
+    <service min="1">swimble.settings</service>
+    <service min="1">swimble.prompts</service>
+    <service min="1">swimble.notify</service>
+    <service min="1">swimble.storage</service>
+    <service min="1">swimble.permissions</service>
+    <service min="1">swimble.video</service>
+    <service min="1">swimble.capture</service>
+  </swimble>
 </bundle>

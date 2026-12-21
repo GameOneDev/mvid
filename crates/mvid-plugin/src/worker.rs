@@ -16,6 +16,8 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::Child;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -82,6 +84,7 @@ pub struct Worker {
     done: std_mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
     launch: Option<LaunchTarget>,
+    app_up: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -92,6 +95,8 @@ impl Worker {
         let (sd_tx, sd_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Option<LaunchTarget>>(1);
         let (done_tx, done_rx) = std_mpsc::sync_channel::<()>(1);
+        let app_up = Arc::new(AtomicBool::new(false));
+        let up = Arc::clone(&app_up);
         let thread = std::thread::Builder::new()
             .name("mvid-worker".into())
             .spawn(move || {
@@ -107,7 +112,7 @@ impl Worker {
                     }
                 };
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rt.block_on(run(api, cfg, in_rx, sd_rx, ready_tx))
+                    rt.block_on(run(api, cfg, in_rx, sd_rx, ready_tx, &up))
                 }));
                 let deadline = match res {
                     Ok(d) => d,
@@ -136,7 +141,14 @@ impl Worker {
             done: done_rx,
             thread: Some(thread),
             launch,
+            app_up,
         })
+    }
+
+    /// Set while an authenticated app is connected over IPC (read by the
+    /// Swimble engine watchdog in `exports`).
+    pub fn app_connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.app_up)
     }
 
     /// Sender for callback events.
@@ -198,6 +210,7 @@ async fn run<A: MumbleApi>(
     mut inputs: mpsc::UnboundedReceiver<Input>,
     mut shutdown: oneshot::Receiver<Instant>,
     ready: std_mpsc::SyncSender<Option<LaunchTarget>>,
+    app_up: &AtomicBool,
 ) -> Option<Instant> {
     let mut core = Core::new(api, cfg.core.clone(), Instant::now());
     let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<IpcEvent>();
@@ -281,7 +294,9 @@ async fn run<A: MumbleApi>(
         }
         poll_launched(&mut core, &mut launched);
         deliver(&mut core, &mut active);
+        app_up.store(active.is_some(), Ordering::Release);
     }
+    app_up.store(false, Ordering::Release);
 
     // Shutdown: tell the app, stop accepting (drops the listener, which
     // unlinks the socket), give the writer a moment to flush, within the

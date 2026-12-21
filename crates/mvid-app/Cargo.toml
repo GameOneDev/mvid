@@ -16,11 +16,12 @@ publish = false
 [dependencies]
 bytemuck = "1.25.2"
 dirs = "7.0.0"
-eframe = "0.35.0"
+# The window (feature `gui`).
+eframe = { version = "0.35.0", optional = true }
 # Only to turn on `bytemuck` (Color32 <-> RGBA bytes without copying pixels).
-egui = { version = "0.35.0", default-features = false, features = ["bytemuck"] }
+egui = { version = "0.35.0", default-features = false, features = ["bytemuck"], optional = true }
 # Linux update tarball (update/linux.rs); already used by mvid-proto.
-flate2 = "1.1.11"
+flate2 = { version = "1.1.11", optional = true }
 futures-util = "0.3.34"
 interprocess = { version = "2.4.10", features = ["tokio"] }
 livekit = { version = "=0.12.1", features = ["rustls-tls-webpki-roots"] }
@@ -31,10 +32,10 @@ parking_lot = "0.12.5"
 rtrb = "0.4.1"
 # Update checks and downloads (update/http.rs): the reqwest that livekit
 # already builds into the app (rustls, ring, webpki roots), no new features.
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 # SHA-256 of update downloads (checked against the release's SHA256SUMS).
-sha2 = "0.11.1"
+sha2 = { version = "0.11.1", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal", "fs"] }
 toml = "1.2.3"
@@ -42,9 +43,26 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [features]
-default = ["camera"]
+default = ["camera", "gui", "updater"]
 ## Camera capture via nokhwa (per-OS native backend).
 camera = ["dep:nokhwa"]
+## The companion app's own window (egui/wgpu), its single-instance socket,
+## mvid:// Apple Events and "start with Mumble". Without it the crate is a
+## library whose controller ([`core`]) renders through a caller's
+## `FrameSink` and reports `ViewModel`s to a caller's observer (an embedding
+## host such as the Swimble engine).
+gui = ["dep:eframe", "dep:egui", "dep:raw-window-handle"]
+## Checking GitHub for new versions and installing them (`update`).
+updater = ["dep:reqwest", "dep:sha2", "dep:flate2"]
+
+[[bin]]
+name = "mvid-app"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[test]]
+name = "update_flow"
+required-features = ["updater"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -62,7 +80,7 @@ block2 = "0.6.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # The window's HWND, to pace UI frames to its monitor (ui.rs, `pacer`).
-raw-window-handle = "0.6.2"
+raw-window-handle = { version = "0.6.2", optional = true }
 nokhwa = { version = "0.10", optional = true, features = ["input-msmf"] }
 # Screen-share audio: WASAPI process loopback capture
 # (media/audio_capture/windows.rs) and shared-mode render for viewers

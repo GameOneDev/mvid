@@ -18,6 +18,10 @@ Everyone who wants to watch or share needs both, with Mumble 1.5 or newer
 (plugin API 1.2). The Mumble server needs nothing special; it must be
 version 1.4 or newer.
 
+**Using Swimble on a Mac?** Then you only need the plugin: the same
+`mvid-<version>.mumble_plugin` brings its video engine along, and everything
+appears inside Swimble's own windows. See [mvid in Swimble](#mvid-in-swimble-macos).
+
 ## Install
 
 ### 1. The plugin
@@ -32,6 +36,53 @@ version 1.4 or newer.
 
 One bundle covers Windows (x64), Linux (x64 and arm64) and macOS (Apple
 Silicon and Intel, including the Intel build of Mumble running under Rosetta).
+
+### mvid in Swimble (macOS)
+
+[Swimble](https://github.com/GameOneDev/Swimble) is a native macOS Mumble
+client that can run plugins like mvid natively. In Swimble you install only
+the plugin; **no mvid app is needed**, and Swimble users and Mumble users
+watch each other as usual (direct and server mode).
+
+1. Install `mvid-<version>.mumble_plugin`: **Plugins ▸ Install Plugin…** in
+   the menu bar, the **Install Plugin…** button in **Settings ▸ Plugins**, or
+   drag the file onto a server window. Swimble checks the video engine inside
+   the bundle against its checksum.
+2. Enable **mvid** in **Settings ▸ Plugins**. The first time, Swimble shows a
+   trust sheet with the file's path, SHA-256, signature and what mvid asks
+   for: UI, storage, secrets (your TURN password), video, notifications,
+   prompts, and screen, camera and computer-audio capture. You can untick
+   items; mvid then does without that feature.
+
+How it looks:
+
+- **Share and watch** from the server window's voice HUD: **Share Screen** /
+  **Stop Screen**, **Camera** / **Stop Camera**, a viewer count while you
+  share, and **Viewer**. Right-click a user for **Watch screen**, **Watch
+  camera** or **Stop watching**; an icon next to a name shows who is
+  sharing.
+- **Video** opens in a Swimble window, one tile per stream (and your own
+  preview), each with **Stop** and, for screens with computer audio, a
+  volume slider and mute. A hidden tile stops decoding until you show it
+  again.
+- **Settings** are on mvid's page in **Settings ▸ Plugins**: the same choices
+  as the app's ⚙ Settings (quality, camera, direct connections, relay,
+  TURN, advanced video settings, log level), except autostart and updates,
+  which do not apply. They are stored by Swimble, separately from the mvid
+  app's `config.toml`.
+- **Questions** (allow direct connections, trust a video bridge, help relay)
+  appear as Swimble sheets titled "mvid asks".
+- **macOS permissions** (screen recording, camera, system audio) are asked
+  for **Swimble**, not mvid, because mvid runs inside Swimble. While you
+  share, Swimble shows its sharing indicator; its **Stop** ends the share.
+- A status chip in the window shows "mvid" and how many streams are live.
+
+If mvid cannot start its engine in Swimble (for example a damaged
+bundle, a bundle without the engine, or another plugin that already loaded
+its own copy of WebRTC), its page in
+**Settings ▸ Plugins** says *"Native video unavailable: … ; using the mvid
+companion app."* mvid then works exactly as in Mumble: install and start the
+mvid app (below). After updating the plugin, restart Swimble.
 
 ### 2. The app
 
@@ -491,4 +542,5 @@ Useful keys:
 | "Video bridge is busy (rate_limited); asking again in 5 s" | You (or the app) asked the bridge for access too often. The app asks again after 5, 15 and 30 seconds and then falls back to direct (P2P) connections. |
 | Watching never starts in direct mode | One side may be behind a strict NAT or firewall. Configure a TURN server, or ask the server admin to run the bridge. |
 | The video is blurry or choppy | Right-click it and **Show video stats**. "limited by bandwidth" or packet loss: the connection is the limit (try **Data saver** or **Balanced**). "limited by cpu": the sharer's computer is the limit (try a lower frame rate or resolution). For text, choose **Text & slides**. |
+| Swimble: mvid's settings page says "Native video unavailable" | The engine did not start; the reason follows. mvid now uses the companion app: install and start it as for Mumble. If the reason is a permission Swimble has not granted, turn mvid's **ui** and **video** permissions back on in Swimble's Plugins settings and re-enable the plugin. Reinstall the bundle from the release if the file was damaged, restart Swimble after an update, and check Swimble's plugin log. |
 | Mumble's plugin installer says "Unable to find plugin for the current OS and architecture" | The bundle has no library for your platform. Report it with your Mumble version and the OS/architecture shown in Mumble's About dialog. |

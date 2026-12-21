@@ -23,6 +23,10 @@ on:
         description: macOS universal library
         type: boolean
         default: true
+      swimble-engine:
+        description: Swimble video engine (macOS universal, needs macOS)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -79,11 +83,52 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      # Compiled dependencies (and the cargo registry), per platform. Unlike
+      # ci.yml this saves on every branch: this workflow only runs by hand,
+      # and a branch's cache is reused by that branch's later runs (caches of
+      # main are reused everywhere). The engine run has its own key: it
+      # builds libwebrtc-linked crates the plain plugin build never needs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: build-plugin-${{ matrix.name }}${{ runner.os == 'macOS' && inputs.swimble-engine && '-engine' || '' }}
+          cache-on-failure: true
+          save-if: true
       - name: build plugin
         shell: bash
         env:
           MVID_SIGN_IDENTITY: ""
         run: bash scripts/build-plugin.sh
+      # Exports only mumble_*/swimble_plugin_*, no libwebrtc, size budget,
+      # no static initialisers (macOS).
+      - name: plugin binary gates
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/check-plugin-binary.sh
+      # Swimble engine (macOS universal, links libwebrtc), as in release.yml:
+      # shipped inside the same .mumble_plugin as swimble/libmvid_engine.dylib,
+      # which stock Mumble never extracts.
+      - name: Restore prebuilt libwebrtc (macOS)
+        id: libwebrtc-cache
+        if: runner.os == 'macOS' && inputs.swimble-engine
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: libwebrtc-macOS-universal-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            libwebrtc-macOS-universal-
+      - name: build Swimble engine (macOS, arm64 + x86_64)
+        if: runner.os == 'macOS' && inputs.swimble-engine
+        env:
+          MVID_SIGN_IDENTITY: ""
+        run: bash scripts/build-engine.sh
+      # build-engine.sh downloads the zips (arm64 + x86_64) into
+      # ~/.cache/mvid/libwebrtc/zips on a miss: keep them for the next run.
+      - name: Save prebuilt libwebrtc (macOS)
+        if: runner.os == 'macOS' && inputs.swimble-engine && steps.libwebrtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/mvid/libwebrtc/zips
+          key: ${{ steps.libwebrtc-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plugin-${{ matrix.name }}
@@ -108,7 +153,19 @@ jobs:
           merge-multiple: true
       - run: find dist/plugin -type f -print
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils zip
-      - run: bash scripts/package-plugin.sh
+      # With the engine selected (and macOS built) the bundle must contain it;
+      # otherwise it is the lite bundle, identical to stock.
+      - name: package
+        env:
+          WITH_ENGINE: ${{ inputs.macos && inputs.swimble-engine }}
+        run: |
+          if [ "$WITH_ENGINE" = true ]; then
+            MVID_PACKAGE_ENGINE=1 bash scripts/package-plugin.sh
+            bash scripts/check-plugin-bundle.sh --engine "dist/mvid-$VERSION.mumble_plugin"
+          else
+            MVID_PACKAGE_ENGINE=0 bash scripts/package-plugin.sh
+            bash scripts/check-plugin-bundle.sh --lite "dist/mvid-$VERSION.mumble_plugin"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plugin

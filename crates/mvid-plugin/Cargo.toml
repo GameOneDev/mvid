@@ -21,6 +21,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 mvid-proto = { path = "../mvid-proto" }
+# The Swimble engine's C ABI (no dependencies; types only).
+mvid-engine-abi = { path = "../mvid-engine-abi" }
 getrandom = "0.4.3"
 interprocess = { version = "2.4.10", features = ["tokio"] }
 thiserror = "2.0.21"

@@ -11,6 +11,7 @@ pub mod audio_playback;
 pub mod capture_source;
 #[cfg(target_os = "windows")]
 mod capture_sources_win;
+pub mod pixels;
 pub mod relay;
 pub mod source;
 pub mod test_pattern;
@@ -32,7 +33,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Color32, ColorImage};
 use futures_util::StreamExt;
 use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::prelude::*;
@@ -40,6 +40,8 @@ use livekit::webrtc::video_stream::native::NativeVideoStream;
 use mvid_proto::StreamKind;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
+
+pub use pixels::{Color32, ColorImage};
 
 /// Whose stream a tile shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -107,6 +109,30 @@ pub trait FrameSink: Send + Sync + 'static {
     /// `None` when it never does.
     fn demand_changes(&self) -> Option<watch::Receiver<()>> {
         None
+    }
+    /// Something the UI shows changed (a new view model, the controller
+    /// stopped): repaint. The controller calls this after every change;
+    /// sinks without a window ignore it.
+    fn wake(&self) {}
+    /// Tiles that currently have a picture, sorted (for "statistics on all
+    /// tiles" and the headless frame log). Empty when the sink does not
+    /// keep track.
+    fn tiles(&self) -> Vec<TileKey> {
+        Vec::new()
+    }
+    /// The [`FrameStore`] behind this sink, if it is one: the companion
+    /// app's window and tests read converted frames from it (`get` on a
+    /// `dyn FrameSink`).
+    fn frame_store(&self) -> Option<&FrameStore> {
+        None
+    }
+}
+
+impl dyn FrameSink {
+    /// Snapshot of the frame of `tile`, when this sink is a [`FrameStore`]
+    /// (see [`FrameStore::get`]); `None` for other sinks.
+    pub fn get(&self, tile: TileKey) -> Option<RgbaFrame> {
+        self.frame_store()?.get(tile)
     }
 }
 
@@ -542,6 +568,18 @@ impl FrameSink for FrameStore {
 
     fn demand_changes(&self) -> Option<watch::Receiver<()>> {
         Some(self.demand_tx.subscribe())
+    }
+
+    fn wake(&self) {
+        FrameStore::wake(self);
+    }
+
+    fn tiles(&self) -> Vec<TileKey> {
+        FrameStore::tiles(self)
+    }
+
+    fn frame_store(&self) -> Option<&FrameStore> {
+        Some(self)
     }
 }
 

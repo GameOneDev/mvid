@@ -67,7 +67,7 @@ crate whose binaries or tests link `mvid-app` needs the same build script.**
 
 ```sh
 # Fast: everything except the app (no libwebrtc)
-cargo test -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-bridge -p mvid-devserver
+cargo test -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-engine-abi -p mvid-bridge -p mvid-devserver
 cargo test -p mvid-proto --features crypto
 
 # App and end-to-end tests (links libwebrtc)
@@ -107,7 +107,7 @@ Notes:
 - No clippy warnings: CI runs
   `cargo clippy --workspace --all-targets -- -D warnings`. If you cannot build
   the app, at least run it for the core crates:
-  `cargo clippy -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-bridge -p mvid-devserver --all-targets -- -D warnings`.
+  `cargo clippy -p mvid-proto -p mvid-mumble -p mvid-plugin -p mvid-engine-abi -p mvid-bridge -p mvid-devserver --all-targets -- -D warnings`.
 - Shell scripts: `bash`, `set -euo pipefail`, source `scripts/lib.sh`, and pass
   `shellcheck -x` and `bash -n`.
 - Plugin rules: no panics across FFI (every `extern "C"` entry point catches

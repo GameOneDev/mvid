@@ -7,6 +7,7 @@ members = [
     "crates/mvid-bridge",
     "crates/mvid-devserver",
     "crates/mvid-app", "crates/mvid-e2e",
+    "crates/mvid-engine-abi", "crates/mvid-engine-swimble",
 ]
 # Locally patched crates.io packages (see [patch.crates-io] below).
 exclude = ["vendor/livekit-0.12.1", "vendor/libwebrtc-0.4.2"]

@@ -9,9 +9,21 @@
 #   dist/plugin/macos-universal/libmvid_plugin.dylib
 #                       -> macos/arm64, macos/x86_64, macos/x64, macos/universal
 #
+# plus, for Swimble only (see "Swimble engine" below):
+#
+#   dist/plugin/macos-universal/libmvid_engine.dylib -> swimble/libmvid_engine.dylib
+#
 # LICENSE, THIRD_PARTY_NOTICES.md and (if generated) THIRD_PARTY_LICENSES.html
 # are added next to manifest.xml (Mumble only extracts the library the
 # manifest names and ignores other entries).
+#
+# Swimble engine: when dist/plugin/macos-universal/libmvid_engine.dylib exists
+# (scripts/build-engine.sh), it is added as swimble/libmvid_engine.dylib, with
+# libwebrtc's license and the webrtc-sys notice next to it, and the manifest
+# gets the <swimble abi="1"> block of packaging/plugin/manifest.xml.in with
+# the engine's SHA-256 filled in. Stock Mumble never extracts it. Without an
+# engine the <swimble> block is left out, and the bundle is exactly the plain
+# Mumble plugin bundle ("lite"; in Swimble mvid then uses the companion app).
 #
 # Output: dist/mvid-<version>.mumble_plugin (version from the workspace
 # Cargo.toml). Users install it by double-clicking it (or Settings > Plugins >
@@ -20,6 +32,13 @@
 # Usage: scripts/package-plugin.sh [--build] [--out FILE]
 #   --build     run scripts/build-plugin.sh for this host first
 #   --out FILE  write the bundle to FILE instead of the default path
+#
+# Environment:
+#   MVID_PACKAGE_ENGINE  auto (default): include the engine if it was built;
+#                        1: require it (release builds); 0: never include it
+#                        (lite bundle, identical to a bundle without engine)
+#   MVID_STRICT_NOTICES  1 = fail if the engine's libwebrtc LICENSE.md is
+#                        missing
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
@@ -36,7 +55,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h | --help)
-            sed -n '2,22p' "$0"
+            sed -n '2,41p' "$0"
             exit 0
             ;;
         *) die "unknown argument: $1" ;;
@@ -110,16 +129,89 @@ add_asset "$mac" "macos/libmvid_plugin.dylib" macos arm64 x86_64 x64 universal
 
 [ "$count" -gt 0 ] || die "no plugin libraries found under ${src#"$MVID_ROOT"/}/ (run scripts/build-plugin.sh, or pass --build)"
 
-# Render the manifest: @VERSION@ inline, @ASSETS@ is a line of its own. The
-# template's explanatory XML comment is dropped to keep the shipped file
-# minimal.
+# sha256_of <file>: lower-case hex digest.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$1" | awk '{ print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$1" | awk '{ print $1 }'
+    else
+        die "need 'sha256sum' or 'shasum' to hash the engine"
+    fi
+}
+
+# Swimble engine (see the header). The path under swimble/ is the one the
+# manifest template names and mvid-plugin's engine loader looks for.
+engine="$src/macos-universal/libmvid_engine.dylib"
+engine_mode="${MVID_PACKAGE_ENGINE:-auto}"
+engine_sha=""
+case "$engine_mode" in
+    0 | no | false | off) engine_mode=0 ;;
+    1 | yes | true | on)
+        engine_mode=1
+        [ -f "$engine" ] || die "MVID_PACKAGE_ENGINE=1 but ${engine#"$MVID_ROOT"/} does not exist (run scripts/build-engine.sh on macOS)"
+        ;;
+    auto | "") engine_mode=auto ;;
+    *) die "MVID_PACKAGE_ENGINE must be 0, 1 or auto (got '$engine_mode')" ;;
+esac
+if [ "$engine_mode" != 0 ] && [ -f "$engine" ]; then
+    [ -f "$mac" ] || warn "packaging the Swimble engine without a macOS plugin library; Swimble cannot use it"
+    if command -v lipo >/dev/null 2>&1; then
+        archs="$(lipo -archs "$engine" 2>/dev/null || true)"
+        case " $archs " in
+            *" arm64 "*" x86_64 "* | *" x86_64 "*" arm64 "*) ;;
+            *) warn "$engine is not universal (lipo: $archs); the manifest declares arch=\"universal\"" ;;
+        esac
+    fi
+    mkdir -p "$stage/swimble"
+    cp "$engine" "$stage/swimble/libmvid_engine.dylib"
+    engine_sha="$(sha256_of "$stage/swimble/libmvid_engine.dylib")"
+    [[ "$engine_sha" =~ ^[0-9a-f]{64}$ ]] || die "bad SHA-256 for the engine: '$engine_sha'"
+    # The engine links libwebrtc: ship its notices next to it.
+    # build-engine.sh leaves the LICENSE.md of the libwebrtc it linked next to
+    # the engine; else look where stage-notices.sh does.
+    cp "$MVID_ROOT/packaging/notices/webrtc-sys-NOTICE.md" "$stage/swimble/NOTICE-webrtc-sys.md"
+    if [ -f "$src/macos-universal/LICENSE-libwebrtc.md" ]; then
+        cp "$src/macos-universal/LICENSE-libwebrtc.md" "$stage/swimble/LICENSE-libwebrtc.md"
+    elif lic="$(libwebrtc_license_file)"; then
+        cp "$lic" "$stage/swimble/LICENSE-libwebrtc.md"
+    elif [ "${MVID_STRICT_NOTICES:-0}" = 1 ]; then
+        die "libwebrtc LICENSE.md for the engine not found (expected ${src#"$MVID_ROOT"/}/macos-universal/LICENSE-libwebrtc.md from scripts/build-engine.sh)"
+    else
+        warn "libwebrtc LICENSE.md not found; swimble/LICENSE-libwebrtc.md is missing from the bundle"
+    fi
+    log "including Swimble engine: swimble/libmvid_engine.dylib (sha256 $engine_sha)"
+elif [ "$engine_mode" = 0 ]; then
+    log "MVID_PACKAGE_ENGINE=0: lite bundle (no Swimble engine, no <swimble> block)"
+else
+    log "no Swimble engine in ${src#"$MVID_ROOT"/}/macos-universal/: lite bundle (no <swimble> block)"
+fi
+
+# Render the manifest: @VERSION@ and @ENGINE_SHA256@ inline, @ASSETS@ is a
+# line of its own. The template's explanatory XML comment is dropped to keep
+# the shipped file minimal, and so is the <swimble> block (from the line with
+# "<swimble " to the line with "</swimble>") when no engine is packaged.
 manifest="$stage/manifest.xml"
 in_comment=0
+in_swimble=0
 while IFS= read -r line || [ -n "$line" ]; do
     if [ "$in_comment" = 1 ]; then
         case "$line" in *"-->"*) in_comment=0 ;; esac
         continue
     fi
+    if [ -z "$engine_sha" ]; then
+        if [ "$in_swimble" = 1 ]; then
+            case "$line" in *"</swimble>"*) in_swimble=0 ;; esac
+            continue
+        fi
+        case "$line" in
+            *"<swimble "*)
+                in_swimble=1
+                continue
+                ;;
+        esac
+    fi
+    line="${line//@ENGINE_SHA256@/$engine_sha}"
     case "$line" in
         *"<!--"*"-->"*) continue ;;
         *"<!--"*)
@@ -134,13 +226,22 @@ done <"$template" >"$manifest"
 if command -v xmllint >/dev/null 2>&1; then
     xmllint --noout "$manifest" || die "generated manifest.xml is not well-formed"
 fi
+if grep -q '@[A-Z0-9_]*@' "$manifest"; then
+    die "generated manifest.xml still contains a placeholder: $(grep -o '@[A-Z0-9_]*@' "$manifest" | head -n1)"
+fi
+if [ -n "$engine_sha" ]; then
+    grep -q "sha256=\"$engine_sha\">swimble/libmvid_engine.dylib</component>" "$manifest" ||
+        die "generated manifest.xml does not declare swimble/libmvid_engine.dylib with its SHA-256"
+elif grep -q '<swimble' "$manifest"; then
+    die "lite bundle: generated manifest.xml must not contain a <swimble> block"
+fi
 
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
 bash "$MVID_ROOT/scripts/stage-notices.sh" "$stage"
 entries=(manifest.xml LICENSE THIRD_PARTY_NOTICES.md)
 [ -f "$stage/THIRD_PARTY_LICENSES.html" ] && entries+=(THIRD_PARTY_LICENSES.html)
-for d in windows linux macos; do
+for d in windows linux macos swimble; do
     [ -d "$stage/$d" ] && entries+=("$d")
 done
 
@@ -171,4 +272,4 @@ fi
 
 log "manifest.xml:"
 sed 's/^/    /' "$manifest" >&2
-log "wrote ${out#"$MVID_ROOT"/} ($count librar$([ "$count" = 1 ] && echo y || echo ies), version $version)"
+log "wrote ${out#"$MVID_ROOT"/} ($count librar$([ "$count" = 1 ] && echo y || echo ies)$([ -n "$engine_sha" ] && echo ", Swimble engine" || echo ", lite"), version $version)"
