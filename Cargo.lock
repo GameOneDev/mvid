@@ -3451,7 +3451,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "mvid-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "mvid-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3514,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "mvid-devserver"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "mvid-e2e"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "interprocess",
  "livekit-api",
@@ -3558,11 +3558,11 @@ dependencies = [
 
 [[package]]
 name = "mvid-engine-abi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mvid-engine-swimble"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "interprocess",
  "livekit",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "mvid-mumble"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "mvid-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "interprocess",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "mvid-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ciborium",
  "crypto_box",
