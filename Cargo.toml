@@ -22,7 +22,7 @@ livekit = { path = "vendor/livekit-0.12.1" }
 libwebrtc = { path = "vendor/libwebrtc-0.4.2" }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["GameOneDev and mvid contributors"]
