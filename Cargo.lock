@@ -3090,9 +3090,9 @@ dependencies = [
  "livekit-common",
  "livekit-data-stream",
  "livekit-datatrack",
- "livekit-protocol",
+ "livekit-protocol 0.9.0",
  "livekit-rpc",
- "livekit-signaling",
+ "livekit-signaling 0.3.0",
  "log",
  "parking_lot",
  "prost",
@@ -3105,16 +3105,17 @@ dependencies = [
 
 [[package]]
 name = "livekit-api"
-version = "0.11.0"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ddeff67bdf0847650e19afb76dfa7deda8c8281f2cabfa2b1b00b30ea8074f3"
+checksum = "7a82fd618986ca78084957d292cae14df44e9b664675f67cbca96f00b276b93a"
 dependencies = [
+ "async-trait",
  "base64 0.21.7",
  "chrono",
  "http",
- "livekit-protocol",
+ "livekit-protocol 0.13.0",
  "livekit-region",
- "livekit-signaling",
+ "livekit-signaling 0.4.3",
  "livekit-token",
  "log",
  "pbjson-types",
@@ -3134,11 +3135,11 @@ dependencies = [
 
 [[package]]
 name = "livekit-common"
-version = "0.2.0"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3f650d2deb3112c15372115a3fc814d3462844457572354fdc6fe0c18794760"
+checksum = "6b237a7adaceb23f900b98e10889dca033996e074d1e07ffc544c919f9fa36f5"
 dependencies = [
- "livekit-protocol",
+ "livekit-protocol 0.13.0",
 ]
 
 [[package]]
@@ -3154,7 +3155,7 @@ dependencies = [
  "from_variants",
  "futures-util",
  "livekit-common",
- "livekit-protocol",
+ "livekit-protocol 0.9.0",
  "log",
  "parking_lot",
  "prost",
@@ -3176,7 +3177,7 @@ dependencies = [
  "from_variants",
  "futures-core",
  "indexmap",
- "livekit-protocol",
+ "livekit-protocol 0.9.0",
  "log",
  "rand 0.9.5",
  "thiserror 2.0.21",
@@ -3186,9 +3187,9 @@ dependencies = [
 
 [[package]]
 name = "livekit-net"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0fb7676f2ea3384495fa6d1c56b77305874da9aaacca27e46be78c9410ac35a"
+checksum = "16461b830365be24cbaea17434ca8540e293f54504cc321ab0e04b7aa3f80288"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3216,10 +3217,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "livekit-region"
-version = "0.1.1"
+name = "livekit-protocol"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e94621b7d7cbb4544cd568c8e632852cc174d383055b0e77f4638eb91e43d3b"
+checksum = "2ed973389537c0e7008b7f5d19ce21cf5e40a96ce110d6fc2e68444e20835df7"
+dependencies = [
+ "pbjson",
+ "pbjson-types",
+ "prost",
+ "serde",
+]
+
+[[package]]
+name = "livekit-region"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffaa2c33e776a13b8cfb17ae9c1825799c4d2f59bb431b68bbc3303c488000fd"
 dependencies = [
  "serde",
 ]
@@ -3232,7 +3245,7 @@ checksum = "20124153d7e0bc3d37a6c42ffcbdaa9dc80284be559a06514a041ffb60c29d3f"
 dependencies = [
  "livekit-common",
  "livekit-data-stream",
- "livekit-protocol",
+ "livekit-protocol 0.9.0",
  "log",
  "parking_lot",
  "semver",
@@ -3253,7 +3266,32 @@ dependencies = [
  "http",
  "livekit-common",
  "livekit-net",
- "livekit-protocol",
+ "livekit-protocol 0.9.0",
+ "livekit-region",
+ "log",
+ "os_info",
+ "parking_lot",
+ "prost",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "livekit-signaling"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3826622763d4f8d7842a75649a0bf2bccb6cef3a125da0b12368992c524922af"
+dependencies = [
+ "base64 0.21.7",
+ "device-info",
+ "flate2",
+ "http",
+ "livekit-common",
+ "livekit-net",
+ "livekit-protocol 0.13.0",
  "livekit-region",
  "log",
  "os_info",
@@ -3268,14 +3306,15 @@ dependencies = [
 
 [[package]]
 name = "livekit-token"
-version = "0.5.0"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2bbb6d6f66b63e1345aedc4dd994c7fff551b51fd9be0fe29c97288f6a1a980"
+checksum = "8d70147fd25b20b43ffa58f723cd52cd7b6a6b97c68f8a2f65c7c022c1ad958f"
 dependencies = [
  "hmac",
  "jsonwebtoken",
- "livekit-protocol",
+ "livekit-protocol 0.13.0",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "signature",
  "thiserror 2.0.21",

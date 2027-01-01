@@ -24,6 +24,6 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 [dev-dependencies]
 mvid-app = { path = "../mvid-app" }
 mvid-bridge = { path = "../mvid-bridge" }
-livekit-api = { version = "=0.11.0", default-features = false, features = ["access-token"] }
+livekit-api = { version = "=0.12.3", default-features = false, features = ["access-token"] }
 tempfile = "3.20"
 tokio-util = "0.7"
