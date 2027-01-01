@@ -85,7 +85,7 @@ nokhwa = { version = "0.10", optional = true, features = ["input-msmf"] }
 # Screen-share audio: WASAPI process loopback capture
 # (media/audio_capture/windows.rs) and shared-mode render for viewers
 # (media/audio_playback/windows.rs).
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Media_Audio",
